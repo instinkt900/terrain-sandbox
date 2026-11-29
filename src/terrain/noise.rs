@@ -29,6 +29,21 @@ pub fn value_noise(x: f32, z: f32, seed: u32) -> f32 {
     top + (bottom - top) * tz
 }
 
+/// Value noise that repeats every `period` units in x and z, for seamless textures.
+pub fn value_noise_tiled(x: f32, z: f32, seed: u32, period: i32) -> f32 {
+    let (x0, z0) = (x.floor(), z.floor());
+    let (tx, tz) = (smooth(x - x0), smooth(z - z0));
+    let wrap = |v: i32| v.rem_euclid(period);
+    let (ix, iz) = (x0 as i32, z0 as i32);
+    let a = hash(wrap(ix), wrap(iz), seed);
+    let b = hash(wrap(ix + 1), wrap(iz), seed);
+    let c = hash(wrap(ix), wrap(iz + 1), seed);
+    let d = hash(wrap(ix + 1), wrap(iz + 1), seed);
+    let top = a + (b - a) * tx;
+    let bottom = c + (d - c) * tx;
+    top + (bottom - top) * tz
+}
+
 /// Fractal noise: several octaves of value noise, each one finer and weaker. Range about [-1, 1].
 pub fn fbm(x: f32, z: f32, seed: u32, octaves: u32) -> f32 {
     let (mut sum, mut amplitude, mut frequency, mut total) = (0.0, 1.0, 1.0, 0.0);
@@ -70,6 +85,16 @@ mod tests {
             let x = i as f32 * 0.1;
             let step = (value_noise(x, 3.3, 1) - value_noise(x + 0.001, 3.3, 1)).abs();
             assert!(step < 0.01, "jump of {step} at x = {x}");
+        }
+    }
+
+    #[test]
+    fn tiled_noise_repeats() {
+        for i in 0..100 {
+            let (x, z) = (i as f32 * 0.31, i as f32 * 0.17);
+            let a = value_noise_tiled(x, z, 3, 8);
+            assert!((a - value_noise_tiled(x + 8.0, z, 3, 8)).abs() < 1e-6);
+            assert!((a - value_noise_tiled(x, z - 8.0, 3, 8)).abs() < 1e-6);
         }
     }
 
