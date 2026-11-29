@@ -9,6 +9,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId};
 
 use crate::gpu::Gpu;
+use crate::triangle::TrianglePass;
 
 /// Top-level app. The window only exists after `resumed`, so state is optional.
 #[derive(Default)]
@@ -22,6 +23,7 @@ struct State {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
+    triangle: TrianglePass,
 }
 
 impl State {
@@ -37,11 +39,14 @@ impl State {
             .ok_or_else(|| anyhow::anyhow!("surface not supported by the adapter"))?;
         surface.configure(&gpu.device, &config);
 
+        let triangle = TrianglePass::new(&gpu.device, config.format);
+
         Ok(Self {
             window,
             surface,
             config,
             gpu,
+            triangle,
         })
     }
 
@@ -78,8 +83,8 @@ impl State {
                 label: Some("frame"),
             });
         {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("clear"),
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("main"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
@@ -96,7 +101,8 @@ impl State {
                 })],
                 ..Default::default()
             });
-        } // the pass ends when `_pass` is dropped
+            self.triangle.draw(&mut pass);
+        } // the pass ends when `pass` is dropped
 
         self.gpu.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
