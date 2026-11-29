@@ -60,7 +60,7 @@ impl ShaderWatcher {
         })
     }
 
-    /// File names (e.g. "cubes.wgsl") changed since the last call. Does not block.
+    /// File names (e.g. "terrain.wgsl") changed since the last call. Does not block.
     pub fn changed(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .events

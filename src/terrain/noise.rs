@@ -1,0 +1,80 @@
+//! Value noise: a cheap way to make natural-looking terrain from a seed.
+
+/// Hash two integers and a seed to a float in [0, 1). Same inputs, same output.
+fn hash(x: i32, z: i32, seed: u32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x8da6_b343)
+        ^ (z as u32).wrapping_mul(0xd816_3841)
+        ^ seed.wrapping_mul(0xcb1a_b31f);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0x5bd1_e995);
+    h ^= h >> 15;
+    (h & 0x00ff_ffff) as f32 / 16_777_216.0
+}
+
+fn smooth(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Random values on an integer grid, smoothly blended between grid points. Range [0, 1).
+pub fn value_noise(x: f32, z: f32, seed: u32) -> f32 {
+    let (x0, z0) = (x.floor(), z.floor());
+    let (tx, tz) = (smooth(x - x0), smooth(z - z0));
+    let (ix, iz) = (x0 as i32, z0 as i32);
+    let a = hash(ix, iz, seed);
+    let b = hash(ix + 1, iz, seed);
+    let c = hash(ix, iz + 1, seed);
+    let d = hash(ix + 1, iz + 1, seed);
+    let top = a + (b - a) * tx;
+    let bottom = c + (d - c) * tx;
+    top + (bottom - top) * tz
+}
+
+/// Fractal noise: several octaves of value noise, each one finer and weaker. Range about [-1, 1].
+pub fn fbm(x: f32, z: f32, seed: u32, octaves: u32) -> f32 {
+    let (mut sum, mut amplitude, mut frequency, mut total) = (0.0, 1.0, 1.0, 0.0);
+    for octave in 0..octaves {
+        sum += (value_noise(x * frequency, z * frequency, seed + octave) * 2.0 - 1.0) * amplitude;
+        total += amplitude;
+        amplitude *= 0.5;
+        frequency *= 2.0;
+    }
+    sum / total
+}
+
+/// Height in metres at a world position. Rolling hills with some detail.
+pub fn terrain_height(x: f32, z: f32, seed: u32) -> f32 {
+    let hills = fbm(x / 90.0, z / 90.0, seed, 6) * 30.0;
+    let ridges = (1.0 - fbm(x / 250.0, z / 250.0, seed + 100, 3).abs()) * 40.0;
+    hills + ridges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noise_is_deterministic_and_in_range() {
+        for i in 0..1000 {
+            let (x, z) = (i as f32 * 0.37, i as f32 * -1.13);
+            let v = value_noise(x, z, 7);
+            assert_eq!(v, value_noise(x, z, 7));
+            assert!((0.0..1.0).contains(&v), "{v}");
+            assert!((-1.0..=1.0).contains(&fbm(x, z, 7, 5)));
+        }
+    }
+
+    #[test]
+    fn noise_is_continuous() {
+        // A tiny step in position gives a tiny change in value: no seams at grid lines.
+        for i in 0..1000 {
+            let x = i as f32 * 0.1;
+            let step = (value_noise(x, 3.3, 1) - value_noise(x + 0.001, 3.3, 1)).abs();
+            assert!(step < 0.01, "jump of {step} at x = {x}");
+        }
+    }
+
+    #[test]
+    fn different_seeds_differ() {
+        assert_ne!(value_noise(1.5, 2.5, 1), value_noise(1.5, 2.5, 2));
+    }
+}

@@ -10,13 +10,16 @@ pub struct GlobalsUniform {
     pub view_proj: [[f32; 4]; 4],
     /// xyz = camera position, w unused.
     pub camera_pos: [f32; 4],
+    /// xyz = direction towards the sun (normalised), w unused.
+    pub sun_dir: [f32; 4],
 }
 
 impl GlobalsUniform {
-    pub fn new(view_proj: Mat4, camera_pos: Vec3) -> Self {
+    pub fn new(view_proj: Mat4, camera_pos: Vec3, sun_dir: Vec3) -> Self {
         Self {
             view_proj: view_proj.to_cols_array_2d(),
             camera_pos: camera_pos.extend(1.0).to_array(),
+            sun_dir: sun_dir.normalize().extend(0.0).to_array(),
         }
     }
 }
