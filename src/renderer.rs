@@ -53,7 +53,7 @@ impl Renderer {
     ) -> anyhow::Result<Self> {
         let globals = Globals::new(&gpu.device);
         let tile = TerrainTile::generate(1);
-        let terrain = TerrainPass::new(&gpu.device, format, &globals.layout, &tile)?;
+        let terrain = TerrainPass::new(gpu, format, &globals.layout, &tile)?;
         Ok(Self {
             globals,
             tile,

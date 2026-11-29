@@ -6,6 +6,20 @@ struct Globals {
 };
 @group(0) @binding(0) var<uniform> globals: Globals;
 
+// Bind group 1: the terrain material.
+@group(1) @binding(0) var ground_textures: texture_2d_array<f32>;
+@group(1) @binding(1) var ground_sampler: sampler;
+@group(1) @binding(2) var weight_atlas: texture_2d<f32>;
+@group(1) @binding(3) var weight_sampler: sampler;
+// Ground texture ids of each chunk's four layers.
+@group(1) @binding(4) var<uniform> chunk_layers: array<vec4<u32>, 256>;
+
+const CHUNKS_PER_TILE: u32 = 16u;
+const CHUNK_SIZE: f32 = 16.0;
+const WEIGHT_RES: f32 = 64.0;
+// Metres covered by one repeat of a ground texture.
+const TEXTURE_SCALE: f32 = 4.0;
+
 struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -15,26 +29,45 @@ struct VertexOut {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
+    // The same for every vertex of a draw, so do not interpolate it.
+    @location(2) @interpolate(flat) chunk: u32,
 };
 
 @vertex
-fn vs_main(in: VertexIn) -> VertexOut {
+fn vs_main(in: VertexIn, @builtin(instance_index) chunk: u32) -> VertexOut {
     var out: VertexOut;
     out.clip_position = globals.view_proj * vec4<f32>(in.position, 1.0);
     out.world_pos = in.position;
     out.normal = in.normal;
+    out.chunk = chunk;
     return out;
+}
+
+// Where to read this chunk's weights in the atlas.
+fn weight_uv(chunk: u32, pos: vec2<f32>) -> vec2<f32> {
+    let cell = vec2<f32>(f32(chunk % CHUNKS_PER_TILE), f32(chunk / CHUNKS_PER_TILE));
+    // 0..1 across this chunk.
+    let local = pos / CHUNK_SIZE - cell;
+    // Stay half a texel inside the chunk, so filtering never reads the neighbour's weights:
+    // the neighbour may use different textures for its four layers.
+    let half_texel = 0.5 / WEIGHT_RES;
+    let inside = clamp(local, vec2<f32>(half_texel), vec2<f32>(1.0 - half_texel));
+    return (cell + inside) / f32(CHUNKS_PER_TILE);
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal); // interpolation shortens normals
-    let slope = 1.0 - n.y; // 0 = flat, 1 = vertical
 
-    // Colour from slope: grass on flat ground, rock on steep ground.
-    let grass = vec3<f32>(0.20, 0.35, 0.10);
-    let rock = vec3<f32>(0.35, 0.32, 0.28);
-    let albedo = mix(grass, rock, smoothstep(0.15, 0.35, slope));
+    var w = textureSample(weight_atlas, weight_sampler, weight_uv(in.chunk, in.world_pos.xz));
+    w = w / max(dot(w, vec4<f32>(1.0)), 0.0001);
+    let ids = chunk_layers[in.chunk];
+
+    let uv = in.world_pos.xz / TEXTURE_SCALE;
+    let albedo = textureSample(ground_textures, ground_sampler, uv, ids.x).rgb * w.x
+        + textureSample(ground_textures, ground_sampler, uv, ids.y).rgb * w.y
+        + textureSample(ground_textures, ground_sampler, uv, ids.z).rgb * w.z
+        + textureSample(ground_textures, ground_sampler, uv, ids.w).rgb * w.w;
 
     // Sun (Lambert) plus a sky/ground ambient term.
     let sun = max(dot(n, globals.sun_dir.xyz), 0.0) * vec3<f32>(1.0, 0.95, 0.85);

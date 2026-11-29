@@ -3,21 +3,81 @@
 use glam::Vec3;
 
 use super::heightmap::Heightmap;
+use super::layers::{ChunkLayers, normalize_weights};
 use super::noise;
+use super::textures::{DIRT, GRASS, ROCK, SAND};
 use crate::math::Aabb;
-use crate::world::consts::{CHUNK_CELLS, TILE_VERTS, VERTEX_SPACING};
+use crate::world::consts::{
+    CHUNK_CELLS, CHUNK_SIZE, CHUNKS_PER_TILE, TILE_VERTS, VERTEX_SPACING, WEIGHT_RES,
+};
 
 pub struct TerrainTile {
     pub heights: Heightmap,
+    /// One entry per chunk, row by row: index `cz * CHUNKS_PER_TILE + cx`.
+    pub layers: Vec<ChunkLayers>,
 }
 
 impl TerrainTile {
-    /// A tile of noise hills.
+    /// A tile of noise hills, painted by slope and height.
     pub fn generate(seed: u32) -> Self {
         let heights = Heightmap::from_fn(TILE_VERTS, VERTEX_SPACING, |x, z| {
             noise::terrain_height(x, z, seed)
         });
-        Self { heights }
+        let mut tile = Self {
+            heights,
+            layers: vec![ChunkLayers::single(GRASS); CHUNKS_PER_TILE * CHUNKS_PER_TILE],
+        };
+        tile.auto_paint(seed);
+        tile
+    }
+
+    /// Flat ground at height 0, all grass.
+    pub fn flat() -> Self {
+        Self {
+            heights: Heightmap::flat(TILE_VERTS, VERTEX_SPACING),
+            layers: vec![ChunkLayers::single(GRASS); CHUNKS_PER_TILE * CHUNKS_PER_TILE],
+        }
+    }
+
+    pub fn chunk_index(cx: usize, cz: usize) -> usize {
+        cz * CHUNKS_PER_TILE + cx
+    }
+
+    /// Paint every chunk with grass, dirt, rock and sand from the shape of the ground:
+    /// rock on steep slopes, sand low down, dirt in noisy patches, grass everywhere else.
+    pub fn auto_paint(&mut self, seed: u32) {
+        for cz in 0..CHUNKS_PER_TILE {
+            for cx in 0..CHUNKS_PER_TILE {
+                let mut layers = ChunkLayers::single(GRASS);
+                layers.ids = [GRASS, DIRT, ROCK, SAND];
+                for tz in 0..WEIGHT_RES {
+                    for tx in 0..WEIGHT_RES {
+                        // The texel centre, in tile space.
+                        let texel = CHUNK_SIZE / WEIGHT_RES as f32;
+                        let x = cx as f32 * CHUNK_SIZE + (tx as f32 + 0.5) * texel;
+                        let z = cz as f32 * CHUNK_SIZE + (tz as f32 + 0.5) * texel;
+                        layers.weights[tz * WEIGHT_RES + tx] = self.ground_weights(x, z, seed);
+                    }
+                }
+                self.layers[Self::chunk_index(cx, cz)] = layers;
+            }
+        }
+    }
+
+    /// Weights for [grass, dirt, rock, sand] at one point.
+    fn ground_weights(&self, x: f32, z: f32, seed: u32) -> [u8; 4] {
+        let h = self.heights.sample(x, z);
+        // Slope from the height change over one metre in each direction.
+        let dx = self.heights.sample(x + 0.5, z) - self.heights.sample(x - 0.5, z);
+        let dz = self.heights.sample(x, z + 0.5) - self.heights.sample(x, z - 0.5);
+        let steepness = (dx * dx + dz * dz).sqrt(); // rise per metre
+
+        let rock = smoothstep(0.5, 0.9, steepness);
+        let sand = smoothstep(20.0, 12.0, h) * (1.0 - rock);
+        let patches = noise::fbm(x / 20.0, z / 20.0, seed + 7, 3);
+        let dirt = smoothstep(0.1, 0.4, patches) * (1.0 - rock) * (1.0 - sand);
+        let grass = (1.0 - rock - sand - dirt).max(0.0);
+        normalize_weights([grass, dirt, rock, sand])
     }
 
     /// The first height vertex (x, z) of a chunk. Chunk (cx, cz) covers vertices
@@ -44,21 +104,41 @@ impl TerrainTile {
     }
 }
 
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn chunk_bounds_cover_the_chunk() {
-        let mut tile = TerrainTile {
-            heights: Heightmap::flat(TILE_VERTS, VERTEX_SPACING),
-        };
+        let mut tile = TerrainTile::flat();
         tile.heights.set(20, 18, 5.0); // inside chunk (1, 1)
         let b = tile.chunk_bounds(1, 1);
         assert_eq!(b.min, Vec3::new(16.0, 0.0, 16.0));
         assert_eq!(b.max, Vec3::new(32.0, 5.0, 32.0));
         // The neighbour does not contain the bump.
         assert_eq!(tile.chunk_bounds(2, 1).max.y, 0.0);
+    }
+
+    #[test]
+    fn auto_paint_puts_rock_on_cliffs() {
+        // Flat ground at 30 m (above the sand line), with a cliff along x = 128.
+        let heights = Heightmap::from_fn(TILE_VERTS, VERTEX_SPACING, |x, _| {
+            if x < 128.0 { 30.0 } else { 60.0 }
+        });
+        let mut tile = TerrainTile {
+            heights,
+            ..TerrainTile::flat()
+        };
+        tile.auto_paint(1);
+        let flat = tile.ground_weights(40.0, 40.0, 1);
+        let cliff = tile.ground_weights(128.0, 40.0, 1);
+        assert_eq!(flat[2], 0, "no rock on flat ground: {flat:?}");
+        assert!(cliff[2] > 200, "rock on the cliff: {cliff:?}");
     }
 
     #[test]

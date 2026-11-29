@@ -17,6 +17,11 @@ pub const CHUNK_SIZE: f32 = CHUNK_CELLS as f32 * VERTEX_SPACING;
 /// Tile edge length in metres.
 pub const TILE_SIZE: f32 = TILE_CELLS as f32 * VERTEX_SPACING;
 
+/// Texture layers per chunk.
+pub const LAYERS_PER_CHUNK: usize = 4;
+/// Texels along one side of a chunk's layer weight map (16 m / 64 = 25 cm per texel).
+pub const WEIGHT_RES: usize = 64;
+
 #[cfg(test)]
 mod tests {
     use super::*;

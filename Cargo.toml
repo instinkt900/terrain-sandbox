@@ -17,3 +17,11 @@ notify = "9"
 pollster = "1.0.3"
 wgpu = "30.0.2"
 winit = "0.30"
+
+# Debug builds of image and noise code are very slow. Optimise a little in dev builds,
+# and fully for dependencies (they rarely change, so they are not rebuilt often).
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
