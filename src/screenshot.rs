@@ -1,0 +1,63 @@
+//! Render one frame with no window and save it as a PNG.
+
+use std::path::Path;
+
+use anyhow::Context;
+
+use crate::camera::Camera;
+use crate::gpu::Gpu;
+use crate::renderer::Renderer;
+
+/// sRGB, like the window surface, so the PNG looks the same as the screen.
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+pub fn render_to_pixels(
+    gpu: &Gpu,
+    renderer: &Renderer,
+    camera: &Camera,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let target = gpu.create_target(width, height, FORMAT);
+    let view = target.create_view(&Default::default());
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.render(gpu, &mut encoder, &view, camera);
+    gpu.queue.submit([encoder.finish()]);
+    gpu.read_texture_rgba8(&target)
+}
+
+pub fn save(path: &Path, camera: &Camera, width: u32, height: u32) -> anyhow::Result<()> {
+    let gpu = pollster::block_on(Gpu::headless())?;
+    let renderer = Renderer::new(&gpu, FORMAT, width, height)?;
+    let pixels = render_to_pixels(&gpu, &renderer, camera, width, height);
+    image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)
+        .with_context(|| format!("writing {}", path.display()))?;
+    log::info!("saved {}", path.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The whole renderer, end to end: sky at the top of the image, the scene at the bottom.
+    #[test]
+    fn default_view_has_sky_above_and_scene_below() {
+        let gpu = pollster::block_on(Gpu::headless()).unwrap();
+        let (w, h) = (64, 64);
+        let renderer = Renderer::new(&gpu, FORMAT, w, h).unwrap();
+        let pixels = render_to_pixels(&gpu, &renderer, &Camera::default(), w, h);
+        let pixel = |x: u32, y: u32| &pixels[((y * w + x) * 4) as usize..][..3];
+
+        // SKY_COLOR (linear 0.35, 0.55, 0.85) stored in an sRGB texture.
+        let top = pixel(w / 2, 1);
+        assert!(
+            top.iter()
+                .zip([160, 196, 237])
+                .all(|(&a, b)| (a as i32 - b).abs() <= 2),
+            "top {top:?}"
+        );
+        let bottom = pixel(w / 2, h - 2);
+        assert_ne!(bottom, top, "bottom should show the scene, not the sky");
+    }
+}
