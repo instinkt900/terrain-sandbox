@@ -1,0 +1,191 @@
+//! A free-flying camera and the keyboard/mouse controller that moves it.
+
+use std::collections::HashSet;
+
+use glam::{Mat4, Vec3};
+use winit::keyboard::KeyCode;
+
+/// Camera position and orientation. Y is up. Yaw 0 looks down -Z.
+#[derive(Clone, Copy, Debug)]
+pub struct Camera {
+    pub position: Vec3,
+    /// Turn left/right, radians.
+    pub yaw: f32,
+    /// Look up/down, radians. Kept inside (-90°, 90°).
+    pub pitch: f32,
+    /// Vertical field of view, radians.
+    pub fov_y: f32,
+    pub near: f32,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            position: Vec3::new(0.0, 2.0, 8.0),
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_y: 60f32.to_radians(),
+            near: 0.1,
+        }
+    }
+}
+
+impl Camera {
+    /// Unit vector the camera looks along.
+    pub fn forward(&self) -> Vec3 {
+        let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
+        let (sin_pitch, cos_pitch) = self.pitch.sin_cos();
+        Vec3::new(-sin_yaw * cos_pitch, sin_pitch, -cos_yaw * cos_pitch)
+    }
+
+    /// Unit vector to the camera's right, flat on the ground.
+    pub fn right(&self) -> Vec3 {
+        let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
+        Vec3::new(cos_yaw, 0.0, -sin_yaw)
+    }
+
+    pub fn view(&self) -> Mat4 {
+        glam::camera::rh::view::look_to_mat4(self.position, self.forward(), Vec3::Y)
+    }
+
+    /// Reversed-Z, infinite far plane: depth is 1 at the near plane and goes to 0 far away.
+    pub fn projection(&self, aspect: f32) -> Mat4 {
+        glam::camera::rh::proj::directx::perspective_infinite_reverse(self.fov_y, aspect, self.near)
+    }
+
+    pub fn view_projection(&self, aspect: f32) -> Mat4 {
+        self.projection(aspect) * self.view()
+    }
+}
+
+/// Turns input events into camera movement.
+/// WASD moves, Space/C go up/down, Shift is fast, hold the right mouse button to look.
+pub struct CameraController {
+    held: HashSet<KeyCode>,
+    pub looking: bool,
+    /// Metres per second.
+    pub speed: f32,
+    /// Radians per pixel of mouse movement.
+    pub sensitivity: f32,
+}
+
+impl Default for CameraController {
+    fn default() -> Self {
+        Self {
+            held: HashSet::new(),
+            looking: false,
+            speed: 10.0,
+            sensitivity: 0.003,
+        }
+    }
+}
+
+impl CameraController {
+    pub fn key(&mut self, code: KeyCode, pressed: bool) {
+        if pressed {
+            self.held.insert(code);
+        } else {
+            self.held.remove(&code);
+        }
+    }
+
+    pub fn mouse_motion(&self, camera: &mut Camera, dx: f64, dy: f64) {
+        if !self.looking {
+            return;
+        }
+        camera.yaw -= dx as f32 * self.sensitivity;
+        camera.pitch -= dy as f32 * self.sensitivity;
+        let limit = 89f32.to_radians();
+        camera.pitch = camera.pitch.clamp(-limit, limit);
+    }
+
+    /// Move the camera for one frame. `dt` is the frame time in seconds.
+    pub fn update(&self, camera: &mut Camera, dt: f32) {
+        let mut dir = Vec3::ZERO;
+        let down = |k| self.held.contains(&k);
+        if down(KeyCode::KeyW) {
+            dir += camera.forward();
+        }
+        if down(KeyCode::KeyS) {
+            dir -= camera.forward();
+        }
+        if down(KeyCode::KeyD) {
+            dir += camera.right();
+        }
+        if down(KeyCode::KeyA) {
+            dir -= camera.right();
+        }
+        if down(KeyCode::Space) {
+            dir += Vec3::Y;
+        }
+        if down(KeyCode::KeyC) {
+            dir -= Vec3::Y;
+        }
+
+        let boost = if down(KeyCode::ShiftLeft) { 5.0 } else { 1.0 };
+        // normalize_or_zero: no NaN when no key is held
+        camera.position += dir.normalize_or_zero() * self.speed * boost * dt;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Vec4;
+
+    fn approx(a: Vec3, b: Vec3) -> bool {
+        (a - b).length() < 1e-5
+    }
+
+    #[test]
+    fn default_camera_looks_down_negative_z() {
+        let cam = Camera {
+            yaw: 0.0,
+            pitch: 0.0,
+            ..Default::default()
+        };
+        assert!(approx(cam.forward(), Vec3::NEG_Z));
+        assert!(approx(cam.right(), Vec3::X));
+    }
+
+    #[test]
+    fn positive_yaw_turns_left() {
+        let cam = Camera {
+            yaw: 90f32.to_radians(),
+            ..Default::default()
+        };
+        assert!(approx(cam.forward(), Vec3::NEG_X));
+    }
+
+    #[test]
+    fn reversed_z_puts_near_things_at_higher_depth() {
+        let cam = Camera {
+            position: Vec3::ZERO,
+            ..Default::default()
+        };
+        let vp = cam.view_projection(1.0);
+        let depth = |z: f32| {
+            let clip = vp * Vec4::new(0.0, 0.0, z, 1.0);
+            clip.z / clip.w
+        };
+        let near = depth(-1.0);
+        let far = depth(-1000.0);
+        assert!(near > far, "near {near} should be > far {far}");
+        assert!(far > 0.0 && near <= 1.0);
+    }
+
+    #[test]
+    fn controller_moves_forward_at_speed() {
+        let mut cam = Camera {
+            position: Vec3::ZERO,
+            ..Default::default()
+        };
+        let mut ctl = CameraController::default();
+        ctl.key(KeyCode::KeyW, true);
+        ctl.update(&mut cam, 0.5);
+        assert!(approx(cam.position, Vec3::new(0.0, 0.0, -5.0)));
+        ctl.key(KeyCode::KeyW, false);
+        ctl.update(&mut cam, 0.5);
+        assert!(approx(cam.position, Vec3::new(0.0, 0.0, -5.0)));
+    }
+}

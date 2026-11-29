@@ -1,15 +1,19 @@
 //! The application: owns the window and reacts to winit events.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::WindowEvent;
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
 
+use crate::camera::{Camera, CameraController};
+use crate::cubes::{self, CubesPass};
+use crate::globals::{Globals, GlobalsUniform};
 use crate::gpu::Gpu;
-use crate::triangle::TrianglePass;
 
 /// Top-level app. The window only exists after `resumed`, so state is optional.
 #[derive(Default)]
@@ -23,7 +27,12 @@ struct State {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
-    triangle: TrianglePass,
+    depth_view: wgpu::TextureView,
+    globals: Globals,
+    cubes: CubesPass,
+    camera: Camera,
+    controller: CameraController,
+    last_frame: Instant,
 }
 
 impl State {
@@ -39,14 +48,26 @@ impl State {
             .ok_or_else(|| anyhow::anyhow!("surface not supported by the adapter"))?;
         surface.configure(&gpu.device, &config);
 
-        let triangle = TrianglePass::new(&gpu.device, config.format);
+        let depth_view = gpu.create_depth_view(config.width, config.height);
+        let globals = Globals::new(&gpu.device);
+        let cubes = CubesPass::new(
+            &gpu.device,
+            config.format,
+            &globals.layout,
+            &cubes::test_scene(),
+        );
 
         Ok(Self {
             window,
             surface,
             config,
             gpu,
-            triangle,
+            depth_view,
+            globals,
+            cubes,
+            camera: Camera::default(),
+            controller: CameraController::default(),
+            last_frame: Instant::now(),
         })
     }
 
@@ -57,6 +78,20 @@ impl State {
         self.config.width = size.width;
         self.config.height = size.height;
         self.surface.configure(&self.gpu.device, &self.config);
+        self.depth_view = self.gpu.create_depth_view(size.width, size.height);
+    }
+
+    fn update(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().min(0.1); // clamp after a stall
+        self.last_frame = now;
+
+        self.controller.update(&mut self.camera, dt);
+
+        let aspect = self.config.width as f32 / self.config.height as f32;
+        let uniform =
+            GlobalsUniform::new(self.camera.view_projection(aspect), self.camera.position);
+        self.globals.update(&self.gpu.queue, &uniform);
     }
 
     fn render(&mut self) {
@@ -99,9 +134,18 @@ impl State {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0), // reversed-Z: 0 is "infinitely far"
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
                 ..Default::default()
             });
-            self.triangle.draw(&mut pass);
+            pass.set_bind_group(0, &self.globals.bind_group, &[]);
+            self.cubes.draw(&mut pass);
         } // the pass ends when `pass` is dropped
 
         self.gpu.queue.submit([encoder.finish()]);
@@ -129,11 +173,36 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => state.resize(size),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    state
+                        .controller
+                        .key(code, event.state == ElementState::Pressed);
+                }
+            }
+            WindowEvent::MouseInput {
+                state: button_state,
+                button: MouseButton::Right,
+                ..
+            } => {
+                state.controller.looking = button_state == ElementState::Pressed;
+            }
             WindowEvent::RedrawRequested => {
+                state.update();
                 state.render();
                 state.window.request_redraw(); // draw again next frame
             }
             _ => {}
+        }
+    }
+
+    /// Raw mouse movement. Unlike cursor positions, this keeps coming at the screen edge.
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            state.controller.mouse_motion(&mut state.camera, dx, dy);
         }
     }
 }
