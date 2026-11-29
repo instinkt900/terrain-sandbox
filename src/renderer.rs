@@ -5,9 +5,9 @@ use glam::Vec3;
 use crate::camera::Camera;
 use crate::globals::{Globals, GlobalsUniform};
 use crate::gpu::Gpu;
-use crate::terrain::heightmap::Heightmap;
-use crate::terrain::noise;
+use crate::math::Frustum;
 use crate::terrain::pass::TerrainPass;
+use crate::terrain::tile::TerrainTile;
 
 /// Direction towards the sun: from the north-west (+z is south), 40° above the horizon.
 pub fn sun_direction() -> Vec3 {
@@ -27,8 +27,16 @@ pub const SKY_COLOR: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
+/// Numbers from the last frame, for the overlay.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderStats {
+    pub chunks_drawn: usize,
+    pub chunks_total: usize,
+}
+
 pub struct Renderer {
     pub globals: Globals,
+    pub tile: TerrainTile,
     terrain: TerrainPass,
     depth_view: wgpu::TextureView,
     size: (u32, u32),
@@ -44,10 +52,11 @@ impl Renderer {
         height: u32,
     ) -> anyhow::Result<Self> {
         let globals = Globals::new(&gpu.device);
-        let map = Heightmap::from_fn(257, 1.0, |x, z| noise::terrain_height(x, z, 1));
-        let terrain = TerrainPass::new(&gpu.device, format, &globals.layout, &map)?;
+        let tile = TerrainTile::generate(1);
+        let terrain = TerrainPass::new(&gpu.device, format, &globals.layout, &tile)?;
         Ok(Self {
             globals,
+            tile,
             terrain,
             depth_view: gpu.create_depth_view(width, height),
             size: (width, height),
@@ -83,13 +92,11 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         camera: &Camera,
-    ) {
+    ) -> RenderStats {
         let aspect = self.size.0 as f32 / self.size.1 as f32;
-        let uniform = GlobalsUniform::new(
-            camera.view_projection(aspect),
-            camera.position,
-            sun_direction(),
-        );
+        let view_proj = camera.view_projection(aspect);
+        let frustum = Frustum::from_view_proj(view_proj);
+        let uniform = GlobalsUniform::new(view_proj, camera.position, sun_direction());
         self.globals.update(&gpu.queue, &uniform);
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -114,6 +121,43 @@ impl Renderer {
             ..Default::default()
         });
         pass.set_bind_group(0, &self.globals.bind_group, &[]);
-        self.terrain.draw(&mut pass);
+        let chunks_drawn = self.terrain.draw(&mut pass, &frustum);
+        RenderStats {
+            chunks_drawn,
+            chunks_total: self.terrain.chunk_count(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn culling_draws_some_chunks_but_not_all() {
+        let gpu = pollster::block_on(Gpu::headless()).unwrap();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let renderer = Renderer::new(&gpu, format, 64, 64).unwrap();
+        let target = gpu.create_target(64, 64, format);
+        let view = target.create_view(&Default::default());
+
+        // In the middle of the tile, looking along the ground: about a quarter of the chunks.
+        let camera = Camera {
+            position: Vec3::new(128.0, 100.0, 128.0),
+            yaw: 0.0,
+            pitch: 0.0,
+            ..Default::default()
+        };
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let stats = renderer.render(&gpu, &mut encoder, &view, &camera);
+        gpu.queue.submit([encoder.finish()]);
+
+        assert_eq!(stats.chunks_total, 256);
+        assert!(stats.chunks_drawn > 0, "nothing drawn");
+        assert!(
+            stats.chunks_drawn < 128,
+            "{} drawn: culling does not work",
+            stats.chunks_drawn
+        );
     }
 }

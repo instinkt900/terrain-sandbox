@@ -1,0 +1,31 @@
+//! World sizes. 1.0 = 1 metre, Y is up.
+
+/// Grid cells along one side of a chunk.
+pub const CHUNK_CELLS: usize = 16;
+/// Height vertices along one side of a chunk (cells + 1: chunks share their edge vertices).
+pub const CHUNK_VERTS: usize = CHUNK_CELLS + 1;
+/// Chunks along one side of a tile.
+pub const CHUNKS_PER_TILE: usize = 16;
+/// Grid cells along one side of a tile.
+pub const TILE_CELLS: usize = CHUNK_CELLS * CHUNKS_PER_TILE;
+/// Height vertices along one side of a tile.
+pub const TILE_VERTS: usize = TILE_CELLS + 1;
+/// Metres between height vertices.
+pub const VERTEX_SPACING: f32 = 1.0;
+/// Chunk edge length in metres.
+pub const CHUNK_SIZE: f32 = CHUNK_CELLS as f32 * VERTEX_SPACING;
+/// Tile edge length in metres.
+pub const TILE_SIZE: f32 = TILE_CELLS as f32 * VERTEX_SPACING;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_match_the_design() {
+        assert_eq!(CHUNK_VERTS, 17);
+        assert_eq!(TILE_VERTS, 257);
+        assert_eq!(CHUNK_SIZE, 16.0);
+        assert_eq!(TILE_SIZE, 256.0);
+    }
+}

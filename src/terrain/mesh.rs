@@ -1,6 +1,7 @@
 //! Turn a heightmap into triangles.
 
 use super::heightmap::Heightmap;
+use crate::world::consts::CHUNK_VERTS;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -22,11 +23,12 @@ impl TerrainVertex {
     }
 }
 
-/// One vertex per heightmap sample, at its world position.
-pub fn vertices(map: &Heightmap) -> Vec<TerrainVertex> {
-    let mut out = Vec::with_capacity(map.size * map.size);
-    for z in 0..map.size {
-        for x in 0..map.size {
+/// The vertices of one chunk: `CHUNK_VERTS × CHUNK_VERTS`, starting at height vertex
+/// (`x0`, `z0`), in tile space (metres from the tile corner).
+pub fn chunk_vertices(map: &Heightmap, x0: usize, z0: usize) -> Vec<TerrainVertex> {
+    let mut out = Vec::with_capacity(CHUNK_VERTS * CHUNK_VERTS);
+    for z in z0..z0 + CHUNK_VERTS {
+        for x in x0..x0 + CHUNK_VERTS {
             let (xi, zi) = (x as isize, z as isize);
             out.push(TerrainVertex {
                 position: [
@@ -68,9 +70,9 @@ mod tests {
 
     #[test]
     fn triangles_face_up() {
-        let map = Heightmap::flat(4, 2.0);
-        let verts = vertices(&map);
-        for tri in grid_indices(4).chunks(3) {
+        let map = Heightmap::flat(CHUNK_VERTS, 2.0);
+        let verts = chunk_vertices(&map, 0, 0);
+        for tri in grid_indices(CHUNK_VERTS as u32).chunks(3) {
             let [a, b, c] =
                 [tri[0], tri[1], tri[2]].map(|i| Vec3::from(verts[i as usize].position));
             let normal = (b - a).cross(c - a);
@@ -79,10 +81,12 @@ mod tests {
     }
 
     #[test]
-    fn vertices_sit_on_the_grid() {
-        let map = Heightmap::from_fn(3, 2.0, |x, z| x + z);
-        let verts = vertices(&map);
-        assert_eq!(verts.len(), 9);
-        assert_eq!(verts[5].position, [4.0, 6.0, 2.0]); // x = 2, z = 1
+    fn chunk_vertices_sit_on_the_grid() {
+        let map = Heightmap::from_fn(40, 2.0, |x, z| x + z);
+        let verts = chunk_vertices(&map, 16, 0);
+        assert_eq!(verts.len(), CHUNK_VERTS * CHUNK_VERTS);
+        // First vertex is height vertex (16, 0); the second row starts at (16, 1).
+        assert_eq!(verts[0].position, [32.0, 32.0, 0.0]);
+        assert_eq!(verts[CHUNK_VERTS].position, [32.0, 34.0, 2.0]);
     }
 }
