@@ -12,7 +12,7 @@ use winit::window::{Window, WindowId};
 
 use crate::camera::{Camera, CameraController};
 use crate::gpu::Gpu;
-use crate::renderer::Renderer;
+use crate::renderer::{RenderStats, Renderer};
 use crate::shader::ShaderWatcher;
 use crate::ui::{FrameStats, Overlay};
 
@@ -34,6 +34,7 @@ struct State {
     camera: Camera,
     controller: CameraController,
     stats: FrameStats,
+    render_stats: RenderStats,
     last_frame: Instant,
 }
 
@@ -70,6 +71,7 @@ impl State {
             camera: Camera::default(),
             controller: CameraController::default(),
             stats: FrameStats::default(),
+            render_stats: RenderStats::default(),
             last_frame: Instant::now(),
         })
     }
@@ -129,7 +131,8 @@ impl State {
                 label: Some("frame"),
             });
 
-        self.renderer
+        self.render_stats = self
+            .renderer
             .render(&self.gpu, &mut encoder, &view, &self.camera);
 
         // Split the borrows: the UI closure reads some fields while the overlay is borrowed mutably.
@@ -141,6 +144,7 @@ impl State {
             camera,
             controller,
             stats,
+            render_stats,
             config,
             ..
         } = self;
@@ -162,6 +166,10 @@ impl State {
                         ui.label(format!("GPU: {}", gpu.adapter.get_info().name));
                         let p = camera.position;
                         ui.label(format!("camera: {:.1}, {:.1}, {:.1}", p.x, p.y, p.z));
+                        ui.label(format!(
+                            "chunks: {} / {}",
+                            render_stats.chunks_drawn, render_stats.chunks_total
+                        ));
                         ui.add(
                             egui::Slider::new(&mut controller.speed, 1.0..=200.0).text("speed m/s"),
                         );
