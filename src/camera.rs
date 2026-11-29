@@ -21,9 +21,9 @@ pub struct Camera {
 impl Default for Camera {
     fn default() -> Self {
         Self {
-            position: Vec3::new(0.0, 2.0, 8.0),
+            position: Vec3::new(128.0, 90.0, 330.0),
             yaw: 0.0,
-            pitch: 0.0,
+            pitch: -20f32.to_radians(),
             fov_y: 60f32.to_radians(),
             near: 0.1,
         }
@@ -152,6 +152,7 @@ mod tests {
     fn positive_yaw_turns_left() {
         let cam = Camera {
             yaw: 90f32.to_radians(),
+            pitch: 0.0,
             ..Default::default()
         };
         assert!(approx(cam.forward(), Vec3::NEG_X));
@@ -178,6 +179,7 @@ mod tests {
     fn controller_moves_forward_at_speed() {
         let mut cam = Camera {
             position: Vec3::ZERO,
+            pitch: 0.0,
             ..Default::default()
         };
         let mut ctl = CameraController::default();

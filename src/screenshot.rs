@@ -46,7 +46,13 @@ mod tests {
         let gpu = pollster::block_on(Gpu::headless()).unwrap();
         let (w, h) = (64, 64);
         let renderer = Renderer::new(&gpu, FORMAT, w, h).unwrap();
-        let pixels = render_to_pixels(&gpu, &renderer, &Camera::default(), w, h);
+        // Above the middle of the terrain, looking a little down.
+        let camera = Camera {
+            position: glam::Vec3::new(128.0, 60.0, 128.0),
+            pitch: -10f32.to_radians(),
+            ..Default::default()
+        };
+        let pixels = render_to_pixels(&gpu, &renderer, &camera, w, h);
         let pixel = |x: u32, y: u32| &pixels[((y * w + x) * 4) as usize..][..3];
 
         // SKY_COLOR (linear 0.35, 0.55, 0.85) stored in an sRGB texture.
