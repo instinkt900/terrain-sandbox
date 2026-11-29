@@ -3,3 +3,7 @@ pub mod camera;
 pub mod cubes;
 pub mod globals;
 pub mod gpu;
+pub mod renderer;
+pub mod screenshot;
+pub mod shader;
+pub mod ui;

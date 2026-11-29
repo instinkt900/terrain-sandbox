@@ -11,9 +11,10 @@ use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
 
 use crate::camera::{Camera, CameraController};
-use crate::cubes::{self, CubesPass};
-use crate::globals::{Globals, GlobalsUniform};
 use crate::gpu::Gpu;
+use crate::renderer::Renderer;
+use crate::shader::ShaderWatcher;
+use crate::ui::{FrameStats, Overlay};
 
 /// Top-level app. The window only exists after `resumed`, so state is optional.
 #[derive(Default)]
@@ -27,11 +28,12 @@ struct State {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
-    depth_view: wgpu::TextureView,
-    globals: Globals,
-    cubes: CubesPass,
+    renderer: Renderer,
+    overlay: Overlay,
+    shader_watcher: Option<ShaderWatcher>,
     camera: Camera,
     controller: CameraController,
+    stats: FrameStats,
     last_frame: Instant,
 }
 
@@ -43,30 +45,31 @@ impl State {
         let gpu = Gpu::new(instance, Some(&surface)).await?;
 
         let size = window.inner_size();
-        let config = surface
+        let mut config = surface
             .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
             .ok_or_else(|| anyhow::anyhow!("surface not supported by the adapter"))?;
+        // Allow a second, non-sRGB view of the frame for egui.
+        config.view_formats.push(config.format.remove_srgb_suffix());
         surface.configure(&gpu.device, &config);
 
-        let depth_view = gpu.create_depth_view(config.width, config.height);
-        let globals = Globals::new(&gpu.device);
-        let cubes = CubesPass::new(
-            &gpu.device,
-            config.format,
-            &globals.layout,
-            &cubes::test_scene(),
-        );
+        let renderer = Renderer::new(&gpu, config.format, config.width, config.height)?;
+        let overlay = Overlay::new(&gpu, &window, config.format.remove_srgb_suffix());
+        // Hot reload is a dev convenience: run without it if the watch fails.
+        let shader_watcher = ShaderWatcher::new()
+            .inspect_err(|e| log::warn!("shader hot reload off: {e}"))
+            .ok();
 
         Ok(Self {
             window,
             surface,
             config,
             gpu,
-            depth_view,
-            globals,
-            cubes,
+            renderer,
+            overlay,
+            shader_watcher,
             camera: Camera::default(),
             controller: CameraController::default(),
+            stats: FrameStats::default(),
             last_frame: Instant::now(),
         })
     }
@@ -78,20 +81,24 @@ impl State {
         self.config.width = size.width;
         self.config.height = size.height;
         self.surface.configure(&self.gpu.device, &self.config);
-        self.depth_view = self.gpu.create_depth_view(size.width, size.height);
+        self.renderer.resize(&self.gpu, size.width, size.height);
     }
 
     fn update(&mut self) {
         let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().min(0.1); // clamp after a stall
+        let frame_time = now - self.last_frame;
         self.last_frame = now;
+        self.stats.add(frame_time);
 
+        let dt = frame_time.as_secs_f32().min(0.1); // clamp after a stall
         self.controller.update(&mut self.camera, dt);
 
-        let aspect = self.config.width as f32 / self.config.height as f32;
-        let uniform =
-            GlobalsUniform::new(self.camera.view_projection(aspect), self.camera.position);
-        self.globals.update(&self.gpu.queue, &uniform);
+        if let Some(watcher) = &self.shader_watcher {
+            let changed = watcher.changed();
+            if !changed.is_empty() {
+                self.renderer.reload_shaders(&self.gpu, &changed);
+            }
+        }
     }
 
     fn render(&mut self) {
@@ -110,6 +117,10 @@ impl State {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let ui_view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.config.format.remove_srgb_suffix()),
+            ..Default::default()
+        });
 
         let mut encoder = self
             .gpu
@@ -117,36 +128,49 @@ impl State {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.35,
-                            g: 0.55,
-                            b: 0.85,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0), // reversed-Z: 0 is "infinitely far"
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            pass.set_bind_group(0, &self.globals.bind_group, &[]);
-            self.cubes.draw(&mut pass);
-        } // the pass ends when `pass` is dropped
+
+        self.renderer
+            .render(&self.gpu, &mut encoder, &view, &self.camera);
+
+        // Split the borrows: the UI closure reads some fields while the overlay is borrowed mutably.
+        let Self {
+            overlay,
+            gpu,
+            window,
+            renderer,
+            camera,
+            controller,
+            stats,
+            config,
+            ..
+        } = self;
+        overlay.draw(
+            gpu,
+            window,
+            &mut encoder,
+            &ui_view,
+            (config.width, config.height),
+            |ctx| {
+                egui::Window::new("Debug")
+                    .default_pos([10.0, 10.0])
+                    .show(ctx, |ui| {
+                        ui.label(format!(
+                            "{:.2} ms  ({:.0} fps)",
+                            stats.smoothed_ms,
+                            1000.0 / stats.smoothed_ms
+                        ));
+                        ui.label(format!("GPU: {}", gpu.adapter.get_info().name));
+                        let p = camera.position;
+                        ui.label(format!("camera: {:.1}, {:.1}, {:.1}", p.x, p.y, p.z));
+                        ui.add(
+                            egui::Slider::new(&mut controller.speed, 1.0..=200.0).text("speed m/s"),
+                        );
+                        if let Some(error) = &renderer.shader_error {
+                            ui.colored_label(egui::Color32::LIGHT_RED, error);
+                        }
+                    });
+            },
+        );
 
         self.gpu.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
@@ -170,10 +194,14 @@ impl ApplicationHandler for App {
         let Some(state) = self.state.as_mut() else {
             return;
         };
+
+        // egui sees every event first. If it used the event, the camera does not get it.
+        let used_by_ui = state.overlay.on_window_event(&state.window, &event);
+
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => state.resize(size),
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { event, .. } if !used_by_ui => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     state
                         .controller
@@ -185,7 +213,11 @@ impl ApplicationHandler for App {
                 button: MouseButton::Right,
                 ..
             } => {
-                state.controller.looking = button_state == ElementState::Pressed;
+                // Always accept the release, so we never get stuck in look mode.
+                let pressed = button_state == ElementState::Pressed;
+                if !pressed || !used_by_ui {
+                    state.controller.looking = pressed;
+                }
             }
             WindowEvent::RedrawRequested => {
                 state.update();

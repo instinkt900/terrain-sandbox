@@ -4,6 +4,7 @@ use glam::Vec3;
 use wgpu::util::DeviceExt;
 
 use crate::gpu::DEPTH_FORMAT;
+use crate::shader;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -91,9 +92,13 @@ pub fn test_scene() -> Vec<Cube> {
 
 pub struct CubesPass {
     pipeline: wgpu::RenderPipeline,
+    pipeline_layout: wgpu::PipelineLayout,
+    target_format: wgpu::TextureFormat,
     vertex_buffer: wgpu::Buffer,
     vertex_count: u32,
 }
+
+const SHADER: &str = "cubes.wgsl";
 
 impl CubesPass {
     pub fn new(
@@ -101,18 +106,41 @@ impl CubesPass {
         target_format: wgpu::TextureFormat,
         globals_layout: &wgpu::BindGroupLayout,
         cubes: &[Cube],
-    ) -> Self {
-        let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/cubes.wgsl"));
-
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    ) -> anyhow::Result<Self> {
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cubes layout"),
             bind_group_layouts: &[Some(globals_layout)],
             ..Default::default()
         });
+        let source = shader::load_wgsl(SHADER).map_err(anyhow::Error::msg)?;
+        let pipeline = Self::build_pipeline(device, &pipeline_layout, target_format, &source);
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let vertices: Vec<ColorVertex> = cubes.iter().flat_map(cube_vertices).collect();
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("cube vertices"),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
+        Ok(Self {
+            pipeline,
+            pipeline_layout,
+            target_format,
+            vertex_buffer,
+            vertex_count: vertices.len() as u32,
+        })
+    }
+
+    fn build_pipeline(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        target_format: wgpu::TextureFormat,
+        source: &str,
+    ) -> wgpu::RenderPipeline {
+        let shader = shader::create_module(device, SHADER, source);
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("cubes pipeline"),
-            layout: Some(&layout),
+            layout: Some(layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
@@ -140,20 +168,18 @@ impl CubesPass {
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
-        });
+        })
+    }
 
-        let vertices: Vec<ColorVertex> = cubes.iter().flat_map(cube_vertices).collect();
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("cube vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        Self {
-            pipeline,
-            vertex_buffer,
-            vertex_count: vertices.len() as u32,
+    /// Rebuild the pipeline if `name` is our shader. On a shader error, keep the old pipeline.
+    pub fn reload_shader(&mut self, device: &wgpu::Device, name: &str) -> Result<(), String> {
+        if name != SHADER {
+            return Ok(());
         }
+        let source = shader::load_wgsl(SHADER)?;
+        self.pipeline =
+            Self::build_pipeline(device, &self.pipeline_layout, self.target_format, &source);
+        Ok(())
     }
 
     /// Expects bind group 0 (globals) to be set already.
@@ -213,7 +239,7 @@ mod tests {
             color: Vec3::Z,
         };
         let globals = Globals::new(&gpu.device);
-        let pass_obj = CubesPass::new(&gpu.device, format, &globals.layout, &[red, blue]);
+        let pass_obj = CubesPass::new(&gpu.device, format, &globals.layout, &[red, blue]).unwrap();
 
         let camera = Camera {
             position: Vec3::ZERO,
