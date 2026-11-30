@@ -18,6 +18,7 @@ use crate::editor::Editor;
 use crate::editor::pick::pick_terrain;
 use crate::editor::undo::Changed;
 use crate::gpu::Gpu;
+use crate::objects::library::{ModelLibrary, models_dir};
 use crate::physics::{Character, Physics};
 use crate::renderer::{RenderStats, Renderer};
 use crate::shader::ShaderWatcher;
@@ -68,6 +69,8 @@ struct State {
     /// Load tiles up to this many tiles away from the camera.
     load_radius: i32,
     physics: Physics,
+    /// Every model in assets/models: the renderer and the physics both use it.
+    library: ModelLibrary,
     /// `Some` in walk mode: the character the camera follows.
     walker: Option<Character>,
     last_frame: Instant,
@@ -89,7 +92,18 @@ impl State {
         surface.configure(&gpu.device, &config);
 
         let horizon = world.horizon_heights()?;
-        let renderer = Renderer::new(&gpu, config.format, config.width, config.height, horizon)?;
+        let library = ModelLibrary::load_dir(&models_dir()).unwrap_or_else(|e| {
+            log::warn!("no models: {e:#}");
+            ModelLibrary::default()
+        });
+        let renderer = Renderer::new(
+            &gpu,
+            config.format,
+            config.width,
+            config.height,
+            horizon,
+            &library,
+        )?;
         let overlay = Overlay::new(&gpu, &window, config.format.remove_srgb_suffix());
         // Hot reload is a dev convenience: run without it if the watch fails.
         let shader_watcher = ShaderWatcher::new()
@@ -117,6 +131,7 @@ impl State {
             tiles: TileMap::default(),
             load_radius: 2,
             physics: Physics::default(),
+            library,
             walker: None,
             last_frame: Instant::now(),
         })
@@ -140,10 +155,15 @@ impl State {
     fn apply(&mut self, changes: &[(TileCoord, Changed)]) {
         self.renderer.apply_changes(&self.gpu, &self.tiles, changes);
         for (coord, changed) in changes {
-            if changed.heights.is_some()
-                && let Some(tile) = self.tiles.get(*coord)
-            {
+            let Some(tile) = self.tiles.get(*coord) else {
+                continue;
+            };
+            if changed.heights.is_some() {
                 self.physics.set_tile(*coord, &tile.heights);
+            }
+            if changed.objects {
+                self.physics
+                    .set_tile_objects(*coord, &tile.objects, &self.library);
             }
         }
     }
@@ -208,6 +228,8 @@ impl State {
             self.renderer.add_tile(&self.gpu, &self.tiles, coord);
             if let Some(tile) = self.tiles.get(coord) {
                 self.physics.set_tile(coord, &tile.heights);
+                self.physics
+                    .set_tile_objects(coord, &tile.objects, &self.library);
             }
         }
         for coord in events.unloaded {
@@ -318,6 +340,7 @@ impl State {
             config,
             tiles,
             load_radius,
+            library,
             ..
         } = self;
         // An undo or redo click in the panel; sent to the GPU after the UI has run.
@@ -393,7 +416,7 @@ impl State {
                     });
                 egui::Window::new("Editor")
                     .default_pos([10.0, 220.0])
-                    .show(ctx, |ui| ui_changed = editor.ui(ui, tiles));
+                    .show(ctx, |ui| ui_changed = editor.ui(ui, tiles, &library.names));
             },
         );
 

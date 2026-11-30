@@ -61,6 +61,8 @@ def main():
             continue
         misses = []
         for start, lang, body in blocks(md.read_text()):
+            if not any(l.strip() for l in body):
+                misses.append((start, "(empty code block)"))
             for i, line in enumerate(body):
                 s = line.strip()
                 if not s or s == "// ..." or re.fullmatch(r"//\s*\.\.\..*", s):
