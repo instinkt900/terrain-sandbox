@@ -22,7 +22,7 @@ def split_prefix(line):
 
 def is_special(line):
     s = line.lstrip("> ").strip()
-    return (not s or line.startswith(("```", "|", "<!--", "![[", "#")) or s.startswith(("```", "|", "#"))
+    return (not s or line.startswith(("```", "|", "%%", "![[", "#")) or s.startswith(("```", "|", "#"))
             or s.startswith("[!"))
 
 def starts_item(line):

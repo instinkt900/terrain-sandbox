@@ -30,7 +30,7 @@ for md in sorted(tdir.glob("[0-9][0-9]_*.md")):
         if line.startswith("```"):
             in_code = not in_code
             continue
-        if in_code or line.startswith("|") or line.startswith("<!--") or line.startswith("![["):
+        if in_code or line.startswith("|") or line.startswith("%%") or line.startswith("![["):
             continue
         if len(line) > 110:
             long_lines.append(no)

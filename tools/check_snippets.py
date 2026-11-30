@@ -3,7 +3,7 @@
 
 For each chapter file NN_*.md, every line of each ```rust / ```wgsl block must appear
 (whitespace-trimmed) in some file under src/ at git tag chNN. Lines that are only
-"// ..." (elided code) or blank are skipped. Blocks preceded by <!-- nocheck --> are skipped.
+"// ..." (elided code) or blank are skipped. Blocks preceded by %% nocheck %% are skipped.
 
 usage: check_snippets.py TUTORIAL_DIR [chapter numbers...]
 """
@@ -27,7 +27,7 @@ def blocks(md):
     out, cur, lang, skip_next = [], None, None, False
     for no, line in enumerate(md.splitlines(), 1):
         if cur is None:
-            if line.strip() == "<!-- nocheck -->":
+            if line.strip() == "%% nocheck %%":
                 skip_next = True
                 continue
             m = re.match(r"\s*```(rust|wgsl)\s*$", line)
