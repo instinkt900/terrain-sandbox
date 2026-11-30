@@ -61,7 +61,12 @@ def code_block(args):
         body = lines[k : end + 1]
     elif "from" in opts:
         i = nth_index(lines, opts["from"], 0, skip)
-        end = next(j for j in range(i, len(lines)) if lines[j] == opts["to"]) if "to" in opts else len(lines) - 1
+        if "to" in opts:
+            end = next((j for j in range(i, len(lines)) if lines[j] == opts["to"]), None)
+            if end is None:
+                raise SystemExit(f"{path}: no line equal to {opts['to']!r} after {opts['from']!r}")
+        else:
+            end = len(lines) - 1
         body = lines[i : end + 1]
     else:
         body = lines
