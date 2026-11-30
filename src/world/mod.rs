@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
+use crate::terrain::heightmap::Heightmap;
 use crate::terrain::tile::TerrainTile;
+use consts::{HALF_WORLD_TILES, HORIZON_SPACING, TILE_CELLS, TILE_SIZE};
 
 /// Which tile, in the world's tile grid. Tile (x, z) covers world x from `x * TILE_SIZE` to
 /// `(x + 1) * TILE_SIZE`, and the same for z.
@@ -89,6 +91,34 @@ impl World {
         Ok(tile)
     }
 
+    /// Heights for the horizon mesh: one every HORIZON_SPACING metres over the whole world square,
+    /// row by row. Saved tiles give their real heights; the rest come from the noise.
+    pub fn horizon_heights(&self) -> anyhow::Result<Vec<f32>> {
+        let per_tile = (TILE_SIZE / HORIZON_SPACING) as usize;
+        let size = 2 * HALF_WORLD_TILES as usize * per_tile + 1;
+        let start = -(HALF_WORLD_TILES as f32) * TILE_SIZE;
+        let mut heights: Vec<f32> = (0..size * size)
+            .map(|i| {
+                let (x, z) = ((i % size) as f32, (i / size) as f32);
+                let (wx, wz) = (start + x * HORIZON_SPACING, start + z * HORIZON_SPACING);
+                crate::terrain::noise::terrain_height(wx, wz, self.info.seed)
+            })
+            .collect();
+        // Saved tiles may be edited: use their heights.
+        for entry in fs::read_dir(self.dir.join("tiles"))? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            let Some(coord) = parse_tile_name(&name) else {
+                continue;
+            };
+            if coord.x.abs() >= HALF_WORLD_TILES || coord.z.abs() >= HALF_WORLD_TILES {
+                continue;
+            }
+            let tile = self.load_tile(coord)?;
+            write_horizon_patch(&mut heights, size, coord, &tile.heights);
+        }
+        Ok(heights)
+    }
+
     /// Save a tile. Writes a temporary file first and then renames it, so a crash while saving
     /// never leaves a half-written tile behind.
     pub fn save_tile(&self, coord: TileCoord, tile: &TerrainTile) -> anyhow::Result<()> {
@@ -105,6 +135,30 @@ impl World {
     }
 }
 
+/// "tile_3_-2.bin" -> (3, -2).
+fn parse_tile_name(name: &str) -> Option<TileCoord> {
+    let rest = name.strip_prefix("tile_")?.strip_suffix(".bin")?;
+    let (x, z) = rest.split_once('_')?;
+    Some(TileCoord {
+        x: x.parse().ok()?,
+        z: z.parse().ok()?,
+    })
+}
+
+/// Copy one tile's heights, every HORIZON_SPACING metres, into the horizon height grid.
+pub fn write_horizon_patch(heights: &mut [f32], size: usize, coord: TileCoord, tile: &Heightmap) {
+    let per_tile = (TILE_SIZE / HORIZON_SPACING) as usize;
+    let stride = (TILE_CELLS / per_tile) as isize; // tile vertices between horizon vertices
+    let gx = ((coord.x + HALF_WORLD_TILES) as usize) * per_tile;
+    let gz = ((coord.z + HALF_WORLD_TILES) as usize) * per_tile;
+    for z in 0..=per_tile {
+        for x in 0..=per_tile {
+            let h = tile.get(x as isize * stride, z as isize * stride);
+            heights[(gz + z) * size + gx + x] = h;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,6 +171,32 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn tile_names_parse() {
+        assert_eq!(
+            parse_tile_name("tile_3_-2.bin"),
+            Some(TileCoord { x: 3, z: -2 })
+        );
+        assert_eq!(parse_tile_name("tile_3_-2.bin.tmp"), None);
+        assert_eq!(parse_tile_name("world.ron"), None);
+    }
+
+    #[test]
+    fn horizon_uses_saved_tiles() {
+        let dir = temp_dir("horizon");
+        let world = World::open_or_create(&dir).unwrap();
+        let coord = TileCoord { x: 0, z: 0 };
+        let mut tile = TerrainTile::generate(world.info.seed, coord);
+        tile.heights.set(128, 64, 777.0); // a horizon vertex: 128 and 64 are multiples of 64 m
+        world.save_tile(coord, &tile).unwrap();
+
+        let heights = world.horizon_heights().unwrap();
+        let size = 2 * 32 * 4 + 1;
+        let (x, z) = (32 * 4 + 2, 32 * 4 + 1); // tile (0, 0) starts at grid (128, 128)
+        assert_eq!(heights[z * size + x], 777.0);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

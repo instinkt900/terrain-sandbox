@@ -83,7 +83,8 @@ impl State {
         config.view_formats.push(config.format.remove_srgb_suffix());
         surface.configure(&gpu.device, &config);
 
-        let renderer = Renderer::new(&gpu, config.format, config.width, config.height)?;
+        let horizon = world.horizon_heights()?;
+        let renderer = Renderer::new(&gpu, config.format, config.width, config.height, horizon)?;
         let overlay = Overlay::new(&gpu, &window, config.format.remove_srgb_suffix());
         // Hot reload is a dev convenience: run without it if the watch fails.
         let shader_watcher = ShaderWatcher::new()
@@ -143,7 +144,12 @@ impl State {
             self.renderer.add_tile(&self.gpu, &self.tiles, coord);
         }
         for coord in events.unloaded {
-            self.renderer.remove_tile(coord);
+            let edited = events
+                .unloaded_edits
+                .iter()
+                .find(|(c, _)| *c == coord)
+                .map(|(_, h)| h);
+            self.renderer.remove_tile(&self.gpu, coord, edited);
         }
     }
 
@@ -259,9 +265,15 @@ impl State {
                         ui.label(format!("GPU: {}", gpu.adapter.get_info().name));
                         let p = camera.position;
                         ui.label(format!("camera: {:.1}, {:.1}, {:.1}", p.x, p.y, p.z));
+                        let t = &render_stats.terrain;
                         ui.label(format!(
-                            "chunks: {} / {}",
-                            render_stats.chunks_drawn, render_stats.chunks_total
+                            "chunks: {} / {}, LODs {:?}",
+                            t.chunks_drawn, t.chunks_total, t.chunks_per_lod
+                        ));
+                        ui.label(format!(
+                            "triangles: {}k terrain, {}k horizon",
+                            t.triangles / 1000,
+                            render_stats.horizon_triangles / 1000
                         ));
                         ui.label(format!(
                             "tiles: {} loaded, {loading} loading",

@@ -37,7 +37,7 @@ pub fn save(
     height: u32,
 ) -> anyhow::Result<()> {
     let gpu = pollster::block_on(Gpu::headless())?;
-    let mut renderer = Renderer::new(&gpu, FORMAT, width, height)?;
+    let mut renderer = Renderer::new(&gpu, FORMAT, width, height, world.horizon_heights()?)?;
     // Load the tiles around the camera right away: no streaming for a single frame.
     let mut tiles = TileMap::default();
     for coord in wanted_tiles(camera.position, 2) {
@@ -56,6 +56,7 @@ pub fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::renderer::flat_horizon;
 
     /// The whole renderer, end to end: sky at the top of the image, the scene at the bottom.
     #[test]
@@ -65,7 +66,7 @@ mod tests {
         let coord = crate::world::TileCoord { x: 0, z: 0 };
         let mut tiles = TileMap::default();
         tiles.insert(coord, crate::terrain::tile::TerrainTile::generate(1, coord));
-        let mut renderer = Renderer::new(&gpu, FORMAT, w, h).unwrap();
+        let mut renderer = Renderer::new(&gpu, FORMAT, w, h, flat_horizon()).unwrap();
         renderer.add_tile(&gpu, &tiles, coord);
         // Above the middle of the terrain, looking a little down.
         let camera = Camera {

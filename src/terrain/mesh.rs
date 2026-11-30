@@ -46,6 +46,25 @@ pub fn chunk_vertices(
     out
 }
 
+/// Vertices for a whole `size × size` grid, like `chunk_vertices`, for grids that are not
+/// chunks (the horizon).
+pub fn grid_vertices(
+    height: impl Fn(isize, isize) -> f32,
+    spacing: f32,
+    size: usize,
+) -> Vec<TerrainVertex> {
+    let mut out = Vec::with_capacity(size * size);
+    for z in 0..size as isize {
+        for x in 0..size as isize {
+            out.push(TerrainVertex {
+                position: [x as f32 * spacing, height(x, z), z as f32 * spacing],
+                normal: normal(&height, spacing, x, z).to_array(),
+            });
+        }
+    }
+    out
+}
+
 /// Surface normal at a vertex, from its four neighbours (central differences).
 pub fn normal(height: &impl Fn(isize, isize) -> f32, spacing: f32, x: isize, z: isize) -> Vec3 {
     let dx = height(x + 1, z) - height(x - 1, z);
