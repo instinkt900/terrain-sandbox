@@ -27,6 +27,8 @@ struct Globals {
     shadow_params: vec4<f32>,
     // x = 1: tint the terrain by zone (editor).
     editor_view: vec4<f32>,
+    // x = rain, y = snow, z = ground wetness, w = snow cover (all 0..1).
+    weather: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> globals: Globals;
 // Not available in the shadow pass itself (it writes the map): only fragment shaders use them.
@@ -69,6 +71,13 @@ fn shade(albedo: vec3<f32>, n: vec3<f32>, relative: vec3<f32>) -> vec3<f32> {
     let sun = facing * sun_visibility(relative, n) * globals.sun_color.rgb;
     let ambient = mix(globals.ambient_ground.rgb, globals.ambient_sky.rgb, n.y * 0.5 + 0.5);
     return albedo * (sun + ambient);
+}
+
+// Weather on a surface: wet ground is darker; snow settles on surfaces that face up.
+fn weathered(albedo: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let wet = albedo * mix(1.0, 0.55, globals.weather.z);
+    let snow_here = globals.weather.w * smoothstep(0.55, 0.85, n.y);
+    return mix(wet, vec3<f32>(0.85, 0.88, 0.92), snow_here);
 }
 
 // Distance fog: the further away, the more of the fog colour. `relative` = position - camera.

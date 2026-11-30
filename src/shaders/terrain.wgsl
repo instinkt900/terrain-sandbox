@@ -81,7 +81,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         + textureSample(ground_textures, ground_sampler, uv, ids.z).rgb * w.z
         + textureSample(ground_textures, ground_sampler, uv, ids.w).rgb * w.w;
 
-    let lit = apply_fog(shade(albedo, n, in.relative), in.relative);
+    let lit = apply_fog(shade(weathered(albedo, n), n, in.relative), in.relative);
     let world_xz = tile.origin.xz + in.local_pos.xz;
     var color = mix(lit, vec3<f32>(1.0, 0.85, 0.2), brush_ring(world_xz));
     if globals.editor_view.x > 0.5 {

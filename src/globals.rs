@@ -37,6 +37,8 @@ pub struct GlobalsUniform {
     pub shadow_params: [f32; 4],
     /// x = 1 to tint the terrain by zone (the editor's Zones mode).
     pub editor_view: [f32; 4],
+    /// [rain, snow, wetness of the ground, snow cover], all 0..1.
+    pub weather: [f32; 4],
 }
 
 impl GlobalsUniform {
@@ -60,6 +62,7 @@ impl GlobalsUniform {
             shadow_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             shadow_params: [0.0; 4],
             editor_view: [0.0; 4],
+            weather: [0.0; 4],
         }
     }
 }

@@ -26,7 +26,7 @@ use crate::ui::{FrameStats, Overlay};
 use crate::world::streaming::Streamer;
 use crate::world::tiles::TileMap;
 use crate::world::{TileCoord, World};
-use crate::zones::ZoneSet;
+use crate::zones::{Weather, ZoneSet};
 
 /// Top-level app. The window only exists after `resumed`, so state is optional.
 pub struct App {
@@ -77,6 +77,8 @@ struct State {
     /// Game hours per real second when the clock runs; 0 = stopped.
     day_speed: f32,
     zones: ZoneSet,
+    /// Set from the panel: use this weather instead of the zone's.
+    weather_override: Option<Weather>,
     last_frame: Instant,
 }
 
@@ -139,6 +141,7 @@ impl State {
             walker: None,
             day_speed: 0.0,
             zones: ZoneSet::load_default(),
+            weather_override: None,
             last_frame: Instant::now(),
         })
     }
@@ -285,7 +288,7 @@ impl State {
             self.zones
                 .blend_at(&self.tiles, self.camera.position, self.renderer.hour);
         self.renderer.light = light;
-        self.renderer.weather = weather;
+        self.renderer.weather = self.weather_override.unwrap_or(weather);
         self.renderer.show_zones = self.editor.mode == crate::editor::Mode::Zones;
 
         // Where is the mouse pointing on the terrain? Not while looking around or over a panel.
@@ -364,6 +367,7 @@ impl State {
             library,
             day_speed,
             zones,
+            weather_override,
             ..
         } = self;
         // An undo or redo click in the panel; sent to the GPU after the UI has run.
@@ -410,6 +414,20 @@ impl State {
                             "weather: rain {:.2}, snow {:.2}, wind {:.2}, fog ×{:.1}",
                             w.rain, w.snow, w.wind, w.fog_scale
                         ));
+                        let mut on = weather_override.is_some();
+                        ui.checkbox(&mut on, "override the zone's weather");
+                        match (on, weather_override.as_mut()) {
+                            (true, Some(o)) => {
+                                ui.add(egui::Slider::new(&mut o.rain, 0.0..=1.0).text("rain"));
+                                ui.add(egui::Slider::new(&mut o.snow, 0.0..=1.0).text("snow"));
+                                ui.add(egui::Slider::new(&mut o.wind, 0.0..=1.0).text("wind"));
+                                ui.add(
+                                    egui::Slider::new(&mut o.fog_scale, 0.5..=6.0).text("fog ×"),
+                                );
+                            }
+                            (true, None) => *weather_override = Some(w),
+                            (false, _) => *weather_override = None,
+                        }
                         ui.add(
                             egui::Slider::new(&mut renderer.hour, 0.0..=24.0).text("time of day"),
                         );
