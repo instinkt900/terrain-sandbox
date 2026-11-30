@@ -19,6 +19,7 @@
 //! |   4 × 5          |   x, y, z (tile space), yaw, scale (f32)          |
 //! | 256              | zone id of each chunk (u8)      (version 3 and up) |
 //! | 256 × 5          | water: has water (u8 0/1), height (f32)  (v4 up) |
+//! | 256 × 8          | hole mask of each chunk (u64)   (version 5 and up) |
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -33,8 +34,8 @@ use crate::terrain::tile::TerrainTile;
 const MAGIC: &[u8; 4] = b"TSTL";
 /// Change this when the layout changes, and keep code to read the old versions.
 /// Version 1: heights and layers. Version 2: adds objects. Version 3: adds zones.
-/// Version 4: adds water.
-pub const VERSION: u32 = 4;
+/// Version 4: adds water. Version 5: adds holes.
+pub const VERSION: u32 = 5;
 
 /// What `read_tile` found.
 pub struct TileFile {
@@ -120,6 +121,9 @@ pub fn write_tile(out: &mut impl Write, coord: TileCoord, tile: &TerrainTile) ->
         out.write_all(&[water.is_some() as u8])?;
         out.write_all(&water.unwrap_or(0.0).to_le_bytes())?;
     }
+    for holes in &tile.holes {
+        out.write_all(&holes.to_le_bytes())?;
+    }
     Ok(())
 }
 
@@ -203,6 +207,15 @@ pub fn read_tile(input: &mut impl Read) -> Result<TileFile, TileFileError> {
             *level = (has[0] != 0).then_some(height);
         }
     }
+    // Version 5 added holes. Older files have none.
+    let mut holes = vec![0; chunk_count];
+    if version >= 5 {
+        for mask in &mut holes {
+            let mut b = [0; 8];
+            input.read_exact(&mut b)?;
+            *mask = u64::from_le_bytes(b);
+        }
+    }
 
     let heights = Heightmap {
         size,
@@ -217,6 +230,7 @@ pub fn read_tile(input: &mut impl Read) -> Result<TileFile, TileFileError> {
             objects,
             zones,
             water,
+            holes,
         },
         version,
     })
@@ -256,6 +270,7 @@ mod tests {
         tile.layers[7].weights[100] = [10, 20, 30, 195];
         tile.zones[40] = 2;
         tile.water[41] = Some(-1.5);
+        tile.holes[42] = 0x8000_0000_0000_0001;
         tile.objects.push(ObjectInstance {
             model: "tree_pine".into(),
             position: [1.0, 2.0, 3.0],
@@ -276,7 +291,8 @@ mod tests {
             .iter()
             .map(|o| 2 + o.model.len() + 20)
             .sum::<usize>();
-        bytes.truncate(bytes.len() - object_bytes - tile.zones.len() - tile.water.len() * 5);
+        let later = tile.zones.len() + tile.water.len() * 5 + tile.holes.len() * 8;
+        bytes.truncate(bytes.len() - object_bytes - later);
         bytes
     }
 
@@ -294,6 +310,7 @@ mod tests {
         assert_eq!(file.tile.objects, tile.objects);
         assert_eq!(file.tile.zones, tile.zones);
         assert_eq!(file.tile.water, tile.water);
+        assert_eq!(file.tile.holes, tile.holes);
     }
 
     #[test]
@@ -316,9 +333,10 @@ mod tests {
         let objects = 4 + (2 + "tree_pine".len() + 5 * 4);
         let zones = 256;
         let water = 256 * 5;
+        let holes = 256 * 8;
         assert_eq!(
             bytes.len(),
-            header + heights + chunks + objects + zones + water
+            header + heights + chunks + objects + zones + water + holes
         );
     }
 

@@ -22,6 +22,9 @@ pub const LAYERS_PER_CHUNK: usize = 4;
 /// Texels along one side of a chunk's layer weight map (16 m / 64 = 25 cm per texel).
 pub const WEIGHT_RES: usize = 64;
 
+/// Hole cells along one side of a chunk: 8 × 8 cells of 2 m (WoW's "high-res" holes).
+pub const HOLE_CELLS: usize = 8;
+
 /// The world is tiles -HALF_WORLD_TILES .. HALF_WORLD_TILES in x and z: 64 × 64 tiles, 16 km.
 /// Tiles outside still stream, but the horizon mesh (chapter 12) only covers this square.
 pub const HALF_WORLD_TILES: i32 = 32;

@@ -14,16 +14,17 @@ use crate::objects::ObjectInstance;
 use crate::terrain::heightmap::Heightmap;
 use crate::terrain::layers::ChunkLayers;
 use crate::terrain::textures::{GROUND_TYPES, ROCK};
+use crate::terrain::tile::{TerrainTile, hole_bit};
 use crate::world::TileCoord;
-use crate::world::consts::{CHUNK_SIZE, TILE_SIZE};
+use crate::world::consts::{CHUNK_SIZE, HOLE_CELLS, TILE_SIZE};
 use crate::world::tiles::TileMap;
 use place::ObjectTool;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use sculpt::{Brush, SculptTool, VertexRect};
 use undo::{
-    Changed, Edit, EditGroup, HeightEdit, ObjectEdit, PaintEdit, TileChanges, UndoStack, WaterEdit,
-    ZoneEdit,
+    Changed, Edit, EditGroup, HeightEdit, HoleEdit, ObjectEdit, PaintEdit, TileChanges, UndoStack,
+    WaterEdit, ZoneEdit,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,7 @@ pub enum Mode {
     Objects,
     Zones,
     Water,
+    Holes,
 }
 
 /// What the current stroke has changed so far in one tile.
@@ -50,6 +52,8 @@ struct TileStroke {
     zones_before: Option<Vec<u8>>,
     /// The tile's water before the stroke (water brush only).
     water_before: Option<Vec<Option<f32>>>,
+    /// The tile's holes before the stroke (hole brush only).
+    holes_before: Option<Vec<u64>>,
 }
 
 /// The current stroke, so it can become one undo step.
@@ -77,6 +81,8 @@ pub struct Editor {
     pub zone_id: u8,
     /// Water brush: true fills chunks with water, false removes it.
     pub water_fill: bool,
+    /// Hole brush: true cuts holes, false fills them in.
+    pub hole_cut: bool,
     rng: StdRng,
     /// The mouse button was down last frame (to place one object per click).
     was_down: bool,
@@ -98,6 +104,7 @@ impl Default for Editor {
             scatter_density: 2.0,
             zone_id: 1,
             water_fill: true,
+            hole_cut: true,
             rng: StdRng::seed_from_u64(1),
             was_down: false,
             hit: None,
@@ -135,6 +142,9 @@ impl Editor {
         if self.mode == Mode::Water {
             return self.update_water(tiles, hit);
         }
+        if self.mode == Mode::Holes {
+            return self.update_holes(tiles, hit);
+        }
         let stroke = self.stroke.get_or_insert_with(Stroke::default);
         let flatten_height = *stroke.flatten_height.get_or_insert(hit.y);
 
@@ -170,7 +180,9 @@ impl Editor {
                         ..Default::default()
                     }
                 }
-                Mode::Objects | Mode::Zones | Mode::Water => unreachable!("handled above"),
+                Mode::Objects | Mode::Zones | Mode::Water | Mode::Holes => {
+                    unreachable!("handled above")
+                }
                 Mode::Paint => {
                     let center = Vec2::new(local.x, local.z);
                     let before = &mut tile_stroke.layers_before;
@@ -341,6 +353,65 @@ impl Editor {
         changes
     }
 
+    /// One frame of the hole brush: cut (or fill) every 2 m hole cell whose centre is inside
+    /// the brush.
+    fn update_holes(&mut self, tiles: &mut TileMap, hit: Vec3) -> TileChanges {
+        let stroke = self.stroke.get_or_insert_with(Stroke::default);
+        let cell = CHUNK_SIZE / HOLE_CELLS as f32;
+        let mut changes = Vec::new();
+        for coord in tiles_under(hit, self.brush.radius) {
+            let Some(loaded) = tiles.tiles.get_mut(&coord) else {
+                continue;
+            };
+            let (ox, oz) = coord.origin();
+            let before = loaded.tile.holes.clone();
+            let mut touched = Vec::new();
+            for (index, mask) in loaded.tile.holes.iter_mut().enumerate() {
+                let (cx, cz) = TerrainTile::chunk_coords(index);
+                let old = *mask;
+                for hz in 0..HOLE_CELLS {
+                    for hx in 0..HOLE_CELLS {
+                        let centre = Vec2::new(
+                            ox + cx as f32 * CHUNK_SIZE + (hx as f32 + 0.5) * cell,
+                            oz + cz as f32 * CHUNK_SIZE + (hz as f32 + 0.5) * cell,
+                        );
+                        if centre.distance(Vec2::new(hit.x, hit.z)) <= self.brush.radius {
+                            if self.hole_cut {
+                                *mask |= hole_bit(hx, hz);
+                            } else {
+                                *mask &= !hole_bit(hx, hz);
+                            }
+                        }
+                    }
+                }
+                if *mask != old {
+                    touched.push((cx, cz));
+                }
+            }
+            if !touched.is_empty() {
+                stroke
+                    .tiles
+                    .entry(coord)
+                    .or_default()
+                    .holes_before
+                    .get_or_insert(before);
+                loaded.unsaved = true;
+                // The changed chunks need new meshes: report them as a height change of their
+                // vertices, which rebuilds exactly those chunks (and the physics tile).
+                let rect = touched_rect(&touched);
+                changes.push((
+                    coord,
+                    Changed {
+                        holes: true,
+                        heights: Some(rect),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        changes
+    }
+
     /// The mouse button was released: turn the stroke into one undo step.
     fn finish_stroke(&mut self, tiles: &TileMap) {
         let Some(stroke) = self.stroke.take() else {
@@ -389,6 +460,13 @@ impl Editor {
                     after: tile.water.clone(),
                 }));
             }
+            if let Some(before) = tile_stroke.holes_before {
+                edits.push(Box::new(HoleEdit {
+                    coord,
+                    before,
+                    after: tile.holes.clone(),
+                }));
+            }
         }
         match edits.len() {
             0 => {}
@@ -424,6 +502,7 @@ impl Editor {
             ui.selectable_value(&mut self.mode, Mode::Objects, "Objects");
             ui.selectable_value(&mut self.mode, Mode::Zones, "Zones");
             ui.selectable_value(&mut self.mode, Mode::Water, "Water");
+            ui.selectable_value(&mut self.mode, Mode::Holes, "Holes");
         });
         ui.separator();
         match self.mode {
@@ -440,6 +519,13 @@ impl Editor {
                         ui.selectable_value(&mut self.paint_id, id as u8, ground.name);
                     }
                 });
+            }
+            Mode::Holes => {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.hole_cut, true, "Cut");
+                    ui.selectable_value(&mut self.hole_cut, false, "Fill");
+                });
+                ui.label("Holes are 2 m cells. Place a cave model over them (Objects mode).");
             }
             Mode::Water => {
                 ui.horizontal(|ui| {
@@ -502,6 +588,26 @@ impl Editor {
             }
         });
         changed
+    }
+}
+
+/// The vertex rectangle that covers these chunks (with their edge vertices).
+fn touched_rect(chunks: &[(usize, usize)]) -> VertexRect {
+    let cells = crate::world::consts::CHUNK_CELLS;
+    let (mut x0, mut z0, mut x1, mut z1) = (usize::MAX, usize::MAX, 0, 0);
+    for &(cx, cz) in chunks {
+        x0 = x0.min(cx * cells);
+        z0 = z0.min(cz * cells);
+        x1 = x1.max(cx * cells + cells);
+        z1 = z1.max(cz * cells + cells);
+    }
+    // Shrink by two vertices, so neighbour chunks are not rebuilt for nothing
+    // (`touched_chunks` adds neighbours of edge vertices).
+    VertexRect {
+        x0: x0 + 2,
+        z0: z0 + 2,
+        x1: x1 - 2,
+        z1: z1 - 2,
     }
 }
 
@@ -703,6 +809,26 @@ mod tests {
         assert_eq!(water.iter().filter(|w| **w == Some(3.0)).count(), 4);
         editor.undo(&mut tiles);
         assert!(tiles.get(A).unwrap().water.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn hole_brush_cuts_cells_and_undoes() {
+        let mut tiles = map_with(&[A]);
+        let mut editor = Editor {
+            mode: Mode::Holes,
+            ..Default::default()
+        };
+        editor.brush.radius = 1.5;
+        // Hole cell centres are at odd metres: (101, 101) is one, and its neighbours are 2 m away.
+        let changed = editor.update(&mut tiles, Some(Vec3::new(101.0, 0.0, 101.0)), true, 0.1);
+        editor.update(&mut tiles, None, false, 0.0);
+        assert!(changed[0].1.holes);
+        let tile = tiles.get(A).unwrap();
+        assert!(tile.is_hole(101.0, 101.0));
+        assert!(!tile.is_hole(103.5, 101.0));
+        assert_eq!(tile.holes.iter().map(|m| m.count_ones()).sum::<u32>(), 1);
+        editor.undo(&mut tiles);
+        assert!(tiles.get(A).unwrap().holes.iter().all(|&m| m == 0));
     }
 
     #[test]

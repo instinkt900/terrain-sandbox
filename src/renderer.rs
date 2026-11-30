@@ -300,8 +300,9 @@ impl Renderer {
                 if changed.water || changed.heights.is_some() {
                     self.water.set_tile(*coord, tile);
                 }
-                if changed.water {
-                    self.cover.invalidate(*coord, crate::water::all_chunks()); // no grass under water
+                if changed.water || changed.holes {
+                    // No grass under water or in holes.
+                    self.cover.invalidate(*coord, crate::water::all_chunks());
                 }
                 for &(cx, cz) in &changed.layers {
                     let layers = &tile.layers[TerrainTile::chunk_index(cx, cz)];
@@ -314,7 +315,7 @@ impl Renderer {
 
     fn update_heights(&mut self, gpu: &Gpu, tiles: &TileMap, coord: TileCoord, rect: VertexRect) {
         for (cx, cz) in rect.touched_chunks() {
-            self.terrain.update_chunk(&gpu.queue, tiles, coord, cx, cz);
+            self.terrain.update_chunk(gpu, tiles, coord, cx, cz);
         }
     }
 

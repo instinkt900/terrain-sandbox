@@ -58,6 +58,28 @@ struct ChunkMesh {
     vertex_buffer: wgpu::Buffer,
     /// In tile space.
     bounds: Aabb,
+    /// A chunk with holes has its own index buffer (all LOD levels, minus the holes).
+    /// Chunks without holes use the shared one.
+    holes: Option<(wgpu::Buffer, [std::ops::Range<u32>; LOD_LEVELS])>,
+}
+
+/// The index buffer for a chunk with holes, or `None` if it has none.
+fn hole_indices(
+    device: &wgpu::Device,
+    holes: u64,
+) -> Option<(wgpu::Buffer, [std::ops::Range<u32>; LOD_LEVELS])> {
+    if holes == 0 {
+        return None;
+    }
+    let (indices, ranges) = lod::all_lod_indices_with_holes(holes);
+    // wgpu cannot bind an empty buffer: keep one (unused) index for a chunk that is all hole.
+    let contents: Vec<u32> = if indices.is_empty() { vec![0] } else { indices };
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("chunk indices with holes"),
+        contents: bytemuck::cast_slice(&contents),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    Some((buffer, ranges))
 }
 
 /// The GPU side of one tile.
@@ -217,6 +239,7 @@ impl TerrainPass {
                 chunks.push(ChunkMesh {
                     vertex_buffer,
                     bounds: tile.chunk_bounds(cx, cz),
+                    holes: hole_indices(device, tile.holes[TerrainTile::chunk_index(cx, cz)]),
                 });
             }
         }
@@ -307,9 +330,10 @@ impl TerrainPass {
     }
 
     /// Rebuild one chunk's vertices and bounds, after heights changed.
+    /// Rebuild one chunk's vertices, bounds and holes, after its heights or holes changed.
     pub fn update_chunk(
         &mut self,
-        queue: &wgpu::Queue,
+        gpu: &Gpu,
         tiles: &TileMap,
         coord: TileCoord,
         cx: usize,
@@ -322,9 +346,12 @@ impl TerrainPass {
         let height = |x, z| tiles.vertex_height(coord, x, z);
         let mut vertices = mesh::chunk_vertices(height, VERTEX_SPACING, x0, z0);
         lod::add_skirts(&mut vertices);
-        let chunk = &mut gpu_tile.chunks[TerrainTile::chunk_index(cx, cz)];
-        queue.write_buffer(&chunk.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+        let index = TerrainTile::chunk_index(cx, cz);
+        let chunk = &mut gpu_tile.chunks[index];
+        gpu.queue
+            .write_buffer(&chunk.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
         chunk.bounds = tile.chunk_bounds(cx, cz);
+        chunk.holes = hole_indices(&gpu.device, tile.holes[index]);
     }
 
     /// Send one chunk's layer ids and weight map to the GPU.
@@ -457,7 +484,6 @@ impl TerrainPass {
         camera_pos: Vec3,
     ) -> DrawStats {
         pass.set_pipeline(&self.pipeline);
-        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         let mut stats = DrawStats::default();
         for tile in self.tiles.values() {
             pass.set_bind_group(1, &tile.material, &[]);
@@ -471,7 +497,7 @@ impl TerrainPass {
                     continue;
                 }
                 let level = lod::select_lod(world_bounds.center().distance(camera_pos));
-                let range = self.lod_ranges[level].clone();
+                let range = self.bind_indices(pass, chunk, level);
                 pass.set_vertex_buffer(0, chunk.vertex_buffer.slice(..));
                 stats.triangles += (range.end - range.start) as usize / 3;
                 // One instance, numbered with the chunk index: the shader reads it as
@@ -491,7 +517,6 @@ impl TerrainPass {
     /// Bind group 0 must be the globals *without* the shadow map.
     pub fn draw_shadow(&self, pass: &mut wgpu::RenderPass<'_>, camera_pos: Vec3, radius: f32) {
         pass.set_pipeline(&self.shadow_pipeline);
-        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         for tile in self.tiles.values() {
             pass.set_bind_group(1, &tile.material, &[]);
             for chunk in &tile.chunks {
@@ -504,8 +529,31 @@ impl TerrainPass {
                 }
                 // The same level of detail as the main pass, so the shadows fit the ground.
                 let level = lod::select_lod(center.distance(camera_pos));
+                let range = self.bind_indices(pass, chunk, level);
                 pass.set_vertex_buffer(0, chunk.vertex_buffer.slice(..));
-                pass.draw_indexed(self.lod_ranges[level].clone(), 0, 0..1);
+                pass.draw_indexed(range, 0, 0..1);
+            }
+        }
+    }
+}
+
+impl TerrainPass {
+    /// Bind the chunk's index buffer (its own if it has holes, else the shared one), and return
+    /// the range of the LOD level to draw.
+    fn bind_indices(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        chunk: &ChunkMesh,
+        level: usize,
+    ) -> std::ops::Range<u32> {
+        match &chunk.holes {
+            Some((buffer, ranges)) => {
+                pass.set_index_buffer(buffer.slice(..), wgpu::IndexFormat::Uint32);
+                ranges[level].clone()
+            }
+            None => {
+                pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                self.lod_ranges[level].clone()
             }
         }
     }

@@ -167,8 +167,8 @@ impl State {
             let Some(tile) = self.tiles.get(*coord) else {
                 continue;
             };
-            if changed.heights.is_some() {
-                self.physics.set_tile(*coord, &tile.heights);
+            if changed.heights.is_some() || changed.holes {
+                self.physics.set_tile(*coord, &tile.heights, &tile.holes);
             }
             if changed.objects {
                 self.physics
@@ -239,7 +239,7 @@ impl State {
         for coord in events.loaded {
             self.renderer.add_tile(&self.gpu, &self.tiles, coord);
             if let Some(tile) = self.tiles.get(coord) {
-                self.physics.set_tile(coord, &tile.heights);
+                self.physics.set_tile(coord, &tile.heights, &tile.holes);
                 self.physics
                     .set_tile_objects(coord, &tile.objects, &self.library);
             }

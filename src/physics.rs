@@ -5,14 +5,16 @@ use std::collections::HashMap;
 
 use glam::Vec3;
 use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
+use rapier3d::parry::shape::{HeightField, HeightFieldCellStatus};
 use rapier3d::parry::utils::Array2;
 use rapier3d::prelude::*;
 
 use crate::objects::ObjectInstance;
 use crate::objects::library::ModelLibrary;
 use crate::terrain::heightmap::Heightmap;
+use crate::terrain::tile::{TerrainTile, hole_bit};
 use crate::world::TileCoord;
-use crate::world::consts::TILE_SIZE;
+use crate::world::consts::{CHUNK_CELLS, HOLE_CELLS, TILE_SIZE};
 
 /// Rapier uses its own copy of glam (an older version, through the `glamx` crate), so its `Vec3`
 /// is a different type from ours. These two functions convert between them.
@@ -113,15 +115,39 @@ impl Default for Physics {
 }
 
 impl Physics {
-    /// Add or replace a tile's ground collider.
-    pub fn set_tile(&mut self, coord: TileCoord, heights: &Heightmap) {
-        self.remove_tile(coord);
+    /// Add or replace a tile's ground collider. `holes` is the tile's hole mask per chunk
+    /// (see `TerrainTile::holes`): the heightfield has no triangles there, so you fall through.
+    pub fn set_tile(&mut self, coord: TileCoord, heights: &Heightmap, holes: &[u64]) {
+        self.remove_tile_ground(coord);
         let n = heights.size;
         // Rapier's heightfield: rows go along z, columns along x, and it is centred on its origin.
         let grid = Array2::from_fn(n, n, |row, col| heights.get(col as isize, row as isize));
+        let mut field = HeightField::new(grid, Vector::new(TILE_SIZE, 1.0, TILE_SIZE));
+        // Each hole cell is 2 × 2 heightfield cells (1 m each). Remove both triangles of each.
+        let per = CHUNK_CELLS / HOLE_CELLS;
+        for (index, &mask) in holes.iter().enumerate() {
+            if mask == 0 {
+                continue;
+            }
+            let (cx, cz) = TerrainTile::chunk_coords(index);
+            for hz in 0..HOLE_CELLS {
+                for hx in 0..HOLE_CELLS {
+                    if mask & hole_bit(hx, hz) == 0 {
+                        continue;
+                    }
+                    for dz in 0..per {
+                        for dx in 0..per {
+                            let row = cz * CHUNK_CELLS + hz * per + dz;
+                            let col = cx * CHUNK_CELLS + hx * per + dx;
+                            field.set_cell_status(row, col, HeightFieldCellStatus::CELL_REMOVED);
+                        }
+                    }
+                }
+            }
+        }
         let (ox, oz) = coord.origin();
         let centre = Vec3::new(ox + TILE_SIZE * 0.5, 0.0, oz + TILE_SIZE * 0.5);
-        let collider = ColliderBuilder::heightfield(grid, Vector::new(TILE_SIZE, 1.0, TILE_SIZE))
+        let collider = ColliderBuilder::new(SharedShape::new(field))
             .translation(to_rapier(centre))
             .build();
         let handle = self.colliders.insert(collider);
@@ -129,11 +155,15 @@ impl Physics {
         self.tiles.insert(coord, handle);
     }
 
-    /// Remove a tile's ground and object colliders.
-    pub fn remove_tile(&mut self, coord: TileCoord) {
+    fn remove_tile_ground(&mut self, coord: TileCoord) {
         if let Some(handle) = self.tiles.remove(&coord) {
             self.remove_collider(handle);
         }
+    }
+
+    /// Remove a tile's ground and object colliders.
+    pub fn remove_tile(&mut self, coord: TileCoord) {
+        self.remove_tile_ground(coord);
         for handle in self.objects.remove(&coord).unwrap_or_default() {
             self.remove_collider(handle);
         }
@@ -266,6 +296,7 @@ impl Physics {
 /// A simple collision shape for an object, from its model name:
 /// - trees: a cylinder for the trunk only, so you can walk under the branches,
 /// - bushes: nothing, you walk through them,
+/// - caves: their exact triangles,
 /// - everything else: the convex hull of the model (a shrink-wrap around its vertices).
 fn object_collider(
     object: &ObjectInstance,
@@ -275,6 +306,24 @@ fn object_collider(
     let s = object.scale;
     if object.model.contains("bush") {
         return None;
+    }
+    let rotation = glam::Quat::from_rotation_y(object.yaw);
+    if object.model.contains("cave") {
+        // A cave must collide with exactly its triangles: you walk on the floor inside it.
+        // (A convex hull would fill the tunnel.)
+        let mesh = &library.meshes[library.index_of(&object.model)?];
+        let points = mesh
+            .vertices
+            .iter()
+            .map(|v| to_rapier(rotation * (Vec3::from(v.position) * s)))
+            .collect();
+        let triangles = mesh.indices.chunks(3).map(|t| [t[0], t[1], t[2]]).collect();
+        return Some(
+            ColliderBuilder::trimesh(points, triangles)
+                .ok()?
+                .translation(to_rapier(position))
+                .build(),
+        );
     }
     if object.model.contains("tree") {
         let (half_height, radius) = (1.5 * s, 0.3 * s);
@@ -286,7 +335,6 @@ fn object_collider(
         );
     }
     let mesh = &library.meshes[library.index_of(&object.model)?];
-    let rotation = glam::Quat::from_rotation_y(object.yaw);
     let points: Vec<Vector> = mesh
         .vertices
         .iter()
@@ -308,7 +356,7 @@ mod tests {
 
     fn physics_with(heights: Heightmap) -> Physics {
         let mut physics = Physics::default();
-        physics.set_tile(HOME, &heights);
+        physics.set_tile(HOME, &heights, &[0; 256]);
         physics
     }
 
@@ -435,6 +483,79 @@ mod tests {
 
         physics.remove_tile(HOME);
         assert_eq!(physics.object_collider_count(), 0);
+    }
+
+    #[test]
+    fn character_falls_through_a_hole() {
+        let mut physics = Physics::default();
+        let mut holes = vec![0u64; 256];
+        // Hole cells (2..6, 2..6) of chunk (6, 6): an 8 m square from x, z = 100 to 108.
+        for hz in 2..6 {
+            for hx in 2..6 {
+                holes[TerrainTile::chunk_index(6, 6)] |= hole_bit(hx, hz);
+            }
+        }
+        physics.set_tile(HOME, &Heightmap::flat(TILE_VERTS, VERTEX_SPACING), &holes);
+        let mut over_hole = Character::standing_at(Vec3::new(104.0, 0.0, 104.0));
+        let mut beside = Character::standing_at(Vec3::new(120.0, 0.0, 104.0));
+        simulate(&mut physics, &mut over_hole, Vec3::ZERO, 1.0);
+        simulate(&mut physics, &mut beside, Vec3::ZERO, 1.0);
+        assert!(
+            over_hole.position.y < -3.0,
+            "fell to {}",
+            over_hole.position.y
+        );
+        assert!(beside.grounded && beside.feet().y.abs() < 0.1);
+    }
+
+    /// The whole idea of the chapter: a hole in the ground, a cave model over it, and the
+    /// character walks from the grass down into the cave.
+    #[test]
+    fn character_walks_into_a_cave() {
+        let mut library = ModelLibrary::default();
+        library.add(
+            "cave_entrance".into(),
+            crate::objects::shapes::cave_entrance(),
+        );
+        // Flat ground at 0. The cave mouth at (99, 0, 100), the tunnel going towards -z.
+        let mut holes = vec![0u64; 256];
+        // Holes over the tunnel only: x 96..102 (the tunnel's 6 m), from the mouth back 14 m.
+        // A hole outside the tunnel would be a pit with no floor.
+        for z in 86..100 {
+            for x in 96..102 {
+                let (cx, cz) = (x / 16, z / 16);
+                let (hx, hz) = ((x % 16) / 2, (z % 16) / 2);
+                holes[TerrainTile::chunk_index(cx, cz)] |= hole_bit(hx, hz);
+            }
+        }
+        let mut physics = Physics::default();
+        physics.set_tile(HOME, &Heightmap::flat(TILE_VERTS, VERTEX_SPACING), &holes);
+        let cave = ObjectInstance {
+            model: "cave_entrance".into(),
+            position: [99.0, 0.0, 100.0],
+            yaw: 0.0,
+            scale: 1.0,
+        };
+        physics.set_tile_objects(HOME, &[cave], &library);
+
+        let mut character = Character::standing_at(Vec3::new(99.0, 0.0, 108.0));
+        simulate(&mut physics, &mut character, Vec3::ZERO, 0.5);
+        simulate(&mut physics, &mut character, Vec3::new(0.0, 0.0, -3.0), 8.0);
+        eprintln!(
+            "cave walk ended at {} grounded {}",
+            character.position, character.grounded
+        );
+        // 8 s at 3 m/s: well inside. The floor there is below the ground.
+        assert!(
+            character.position.z < 90.0,
+            "stopped at z = {}",
+            character.position.z
+        );
+        assert!(character.feet().y < -2.0, "feet at {}", character.feet().y);
+        assert!(
+            character.grounded,
+            "standing on the cave floor, not falling"
+        );
     }
 
     #[test]

@@ -21,6 +21,9 @@ pub fn scatter(tile: &mut TerrainTile, coord: TileCoord, seed: u32) {
             let r = |n: u32| random01(gx, gz, seed.wrapping_add(n));
             let x = (cx as f32 + r(1)) * SPACING;
             let z = (cz as f32 + r(2)) * SPACING;
+            if tile.is_hole(x, z) {
+                continue;
+            }
             let Some(model) = pick_model(tile, x, z, r(3)) else {
                 continue;
             };

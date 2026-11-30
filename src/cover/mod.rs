@@ -72,7 +72,10 @@ pub fn generate_chunk(
             let r = |k: u32| random01(gx, gz, seed.wrapping_add(k));
             let x = cx as f32 * CHUNK_SIZE + (ix as f32 + r(1)) * step;
             let z = cz as f32 * CHUNK_SIZE + (iz as f32 + r(2)) * step;
-            // Nothing grows under water.
+            // Nothing grows in holes, or under water.
+            if tile.is_hole(x, z) {
+                continue;
+            }
             if tile
                 .water_at(x, z)
                 .is_some_and(|level| level > tile.heights.sample(x, z))

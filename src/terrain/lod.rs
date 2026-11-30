@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::mesh::TerrainVertex;
-use crate::world::consts::{CHUNK_CELLS, CHUNK_VERTS};
+use crate::world::consts::{CHUNK_CELLS, CHUNK_VERTS, HOLE_CELLS};
 
 /// LOD 0 uses every vertex; each level after that uses every second one of the level before.
 /// Steps 1, 2, 4, 8, 16: a chunk at LOD 4 is two triangles.
@@ -67,12 +67,33 @@ pub fn add_skirts(vertices: &mut Vec<TerrainVertex>) {
 
 /// Indices for one LOD level: the grid with `step` spacing, then the skirt quads.
 pub fn lod_indices(level: usize) -> Vec<u32> {
+    lod_indices_with_holes(level, 0)
+}
+
+/// Is there a hole at grid position (x, z) of a chunk (0..16, in vertex units)?
+fn hole_at(holes: u64, x: u32, z: u32) -> bool {
+    let cell = (CHUNK_CELLS / HOLE_CELLS) as u32; // 2 vertices per hole cell
+    let (hx, hz) = (
+        (x / cell).min(HOLE_CELLS as u32 - 1),
+        (z / cell).min(HOLE_CELLS as u32 - 1),
+    );
+    holes & (1 << (hz * HOLE_CELLS as u32 + hx)) != 0
+}
+
+/// Like `lod_indices`, but leave out the quads over holes. A quad is left out if the hole cell
+/// at its centre is a hole: exact at LOD 0 and 1 (quads of 1 and 2 m); at coarser levels, a far
+/// hole may come out a little bigger or smaller. Skirt pieces next to a hole are left out too,
+/// or you would see a wall inside the hole.
+pub fn lod_indices_with_holes(level: usize, holes: u64) -> Vec<u32> {
     let step = 1u32 << level;
     let n = CHUNK_VERTS as u32;
     let last = CHUNK_CELLS as u32;
     let mut out = Vec::new();
     for z in (0..last).step_by(step as usize) {
         for x in (0..last).step_by(step as usize) {
+            if hole_at(holes, x + step / 2, z + step / 2) {
+                continue;
+            }
             let i = z * n + x; // top-left of the cell
             let (right, down) = (i + step, i + step * n);
             out.extend_from_slice(&[i, down, right]);
@@ -81,6 +102,17 @@ pub fn lod_indices(level: usize) -> Vec<u32> {
     }
     for edge in EDGES {
         for p in (0..last).step_by(step as usize) {
+            // The hole cell just inside the chunk at this piece of edge.
+            let mid = p + step / 2;
+            let (hx, hz) = match edge {
+                Edge::North => (mid, 0),
+                Edge::South => (mid, last - 1),
+                Edge::West => (0, mid),
+                Edge::East => (last - 1, mid),
+            };
+            if hole_at(holes, hx, hz) {
+                continue;
+            }
             let (a, b) = (edge.grid_vertex(p), edge.grid_vertex(p + step));
             let (a_low, b_low) = (edge.skirt_vertex(p), edge.skirt_vertex(p + step));
             if edge.flip() {
@@ -95,10 +127,15 @@ pub fn lod_indices(level: usize) -> Vec<u32> {
 
 /// All LOD levels in one index buffer, and where each level is in it.
 pub fn all_lod_indices() -> (Vec<u32>, [Range<u32>; LOD_LEVELS]) {
+    all_lod_indices_with_holes(0)
+}
+
+/// The same for a chunk with holes.
+pub fn all_lod_indices_with_holes(holes: u64) -> (Vec<u32>, [Range<u32>; LOD_LEVELS]) {
     let mut all = Vec::new();
     let ranges = std::array::from_fn(|level| {
         let start = all.len() as u32;
-        all.extend(lod_indices(level));
+        all.extend(lod_indices_with_holes(level, holes));
         start..all.len() as u32
     });
     (all, ranges)
@@ -171,6 +208,18 @@ mod tests {
                 assert!(low[1] < top[1] - 1.0);
             }
         }
+    }
+
+    #[test]
+    fn holes_remove_their_quads() {
+        // Hole cell (0, 0): the 2 × 2 m in the north-west corner.
+        let full = lod_indices(0).len() / 3;
+        let holed = lod_indices_with_holes(0, 1).len() / 3;
+        // 4 grid quads (8 triangles), and the skirt pieces along both edges at that cell:
+        // 2 north + 2 west, 2 triangles each.
+        assert_eq!(full - holed, 8 + 8);
+        // Every hole: no grid at all, and no skirts.
+        assert!(lod_indices_with_holes(0, u64::MAX).is_empty());
     }
 
     #[test]

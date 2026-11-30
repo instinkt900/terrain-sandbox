@@ -125,7 +125,89 @@ pub fn all_models() -> Vec<(&'static str, MeshData)> {
         ("tree_round", round_tree()),
         ("rock", rock()),
         ("bush", bush()),
+        ("cave_entrance", cave_entrance()),
     ]
+}
+
+/// Tunnel width (and height) in metres.
+pub const CAVE_RADIUS: f32 = 3.0;
+/// The tunnel floor: from the mouth at (0, 0, 0) down to (0, CAVE_DROP, -CAVE_LENGTH).
+pub const CAVE_LENGTH: f32 = 24.0;
+pub const CAVE_DROP: f32 = -8.0;
+
+/// A cave entrance: a tunnel that slopes down into the ground, seen from inside, with rocks
+/// around its mouth. Place it over a hole in the terrain, with the mouth facing +z (yaw 0).
+/// The ground must be cut away above the part of the tunnel that is near the surface: 6 m wide
+/// and 14 m long, from the mouth back into the tunnel. Hole cells are 2 m, on even metres, so put
+/// the cave's centre on an odd metre (x = 99, say): then the tunnel walls are on cell edges and
+/// three hole cells fit the tunnel exactly. A hole outside the tunnel is a pit with no floor.
+pub fn cave_entrance() -> MeshData {
+    let mut mesh = MeshData::default();
+    let (rings, arc) = (12, 10);
+    let floor_at = |t: f32| Vec3::new(0.0, CAVE_DROP * t, -CAVE_LENGTH * t);
+    // Ring `i`, point `j`: j = 0..=arc goes round the half circle from the right floor edge,
+    // over the top, to the left floor edge.
+    let ring_point = |i: usize, j: usize| {
+        let a = j as f32 / arc as f32 * std::f32::consts::PI;
+        floor_at(i as f32 / rings as f32) + Vec3::new(a.cos(), a.sin(), 0.0) * CAVE_RADIUS
+    };
+    let wall = Vec3::new(0.16, 0.15, 0.14);
+    let ground = Vec3::new(0.22, 0.16, 0.10);
+    let mut quad = |p: [Vec3; 4], color: Vec3| {
+        // Corners counter-clockwise as seen from where the normal points.
+        let n = (p[1] - p[0]).cross(p[2] - p[0]);
+        let base = mesh.vertices.len() as u32;
+        for v in p {
+            mesh.vertices.push(vertex(v, n, color));
+        }
+        mesh.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    };
+    for i in 0..rings {
+        // The arched walls and roof, facing in.
+        for j in 0..arc {
+            quad(
+                [
+                    ring_point(i, j),
+                    ring_point(i, j + 1),
+                    ring_point(i + 1, j + 1),
+                    ring_point(i + 1, j),
+                ],
+                wall,
+            );
+        }
+        // The floor, facing up.
+        let (a, b) = (
+            floor_at(i as f32 / rings as f32),
+            floor_at((i + 1) as f32 / rings as f32),
+        );
+        let side = Vec3::X * CAVE_RADIUS;
+        quad([a + side, b + side, b - side, a - side], ground);
+    }
+    // A wall at the far end, facing back up the tunnel: a fan of triangles from the floor middle.
+    let end = floor_at(1.0);
+    for j in 0..arc {
+        let (p, q) = (ring_point(rings, j), ring_point(rings, j + 1));
+        let n = (p - end).cross(q - end);
+        let base = mesh.vertices.len() as u32;
+        for v in [end, p, q] {
+            mesh.vertices.push(vertex(v, n, wall));
+        }
+        mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+    // Rocks around the mouth.
+    for k in 0..7 {
+        let a = k as f32 / 6.0 * std::f32::consts::PI;
+        let mut rock = lumpy_sphere(1.1, 1, 0.35, 40 + k, STONE);
+        let at = Vec3::new(
+            a.cos() * (CAVE_RADIUS + 0.8),
+            a.sin() * (CAVE_RADIUS + 0.4),
+            0.5,
+        );
+        rock.transform(Mat4::from_translation(at));
+        mesh.append(&rock);
+    }
+    mesh
 }
 
 pub fn pine() -> MeshData {
@@ -203,6 +285,31 @@ mod tests {
         assert_faces_out(&frustum(1.0, 0.3, 2.0, 7, Vec3::ONE), |p| {
             Vec3::new(0.0, p.y, 0.0)
         });
+    }
+
+    #[test]
+    fn cave_walls_face_into_the_tunnel() {
+        let cave = cave_entrance();
+        // Only the tunnel part (the rocks come after it): rings × (arc + floor) quads, then the
+        // end wall's 10 triangles.
+        let tunnel_triangles = 12 * (10 + 1) * 2 + 10;
+        for tri in cave.indices[..tunnel_triangles * 3].chunks(3) {
+            let [a, b, c] =
+                [tri[0], tri[1], tri[2]].map(|i| Vec3::from(cave.vertices[i as usize].position));
+            let normal = (b - a).cross(c - a);
+            let centroid = (a + b + c) / 3.0;
+            if centroid.z <= -CAVE_LENGTH + 1e-3 {
+                assert!(normal.z > 0.0, "the end wall must face back up the tunnel");
+                continue;
+            }
+            // The middle of the tunnel at this depth, a little above the floor.
+            let t = (-centroid.z / CAVE_LENGTH).clamp(0.0, 1.0);
+            let axis = Vec3::new(0.0, CAVE_DROP * t + 1.0, -CAVE_LENGTH * t);
+            assert!(
+                normal.dot(axis - centroid) > 0.0,
+                "triangle at {centroid} faces out of the tunnel"
+            );
+        }
     }
 
     #[test]
