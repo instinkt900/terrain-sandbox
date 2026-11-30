@@ -3,7 +3,7 @@
 use glam::Vec3;
 
 use crate::camera::Camera;
-use crate::editor::sculpt::VertexRect;
+use crate::editor::undo::Changed;
 use crate::globals::{Globals, GlobalsUniform};
 use crate::gpu::Gpu;
 use crate::math::Frustum;
@@ -73,10 +73,17 @@ impl Renderer {
         self.depth_view = gpu.create_depth_view(width, height);
     }
 
-    /// Send changed heights to the GPU: rebuild every chunk that uses the changed vertices.
-    pub fn update_terrain(&mut self, gpu: &Gpu, changed: VertexRect) {
-        for (cx, cz) in changed.touched_chunks() {
-            self.terrain.update_chunk(&gpu.queue, &self.tile, cx, cz);
+    /// Send edits to the GPU: rebuild every chunk that uses changed heights,
+    /// and upload the layers of every repainted chunk.
+    pub fn apply_changes(&mut self, gpu: &Gpu, changed: &Changed) {
+        if let Some(rect) = changed.heights {
+            for (cx, cz) in rect.touched_chunks() {
+                self.terrain.update_chunk(&gpu.queue, &self.tile, cx, cz);
+            }
+        }
+        for &(cx, cz) in &changed.layers {
+            let layers = &self.tile.layers[TerrainTile::chunk_index(cx, cz)];
+            self.terrain.upload_layers(&gpu.queue, cx, cz, layers);
         }
     }
 

@@ -59,6 +59,16 @@ pub struct VertexRect {
 }
 
 impl VertexRect {
+    /// The smallest rectangle that holds both.
+    pub fn union(self, other: VertexRect) -> VertexRect {
+        VertexRect {
+            x0: self.x0.min(other.x0),
+            z0: self.z0.min(other.z0),
+            x1: self.x1.max(other.x1),
+            z1: self.z1.max(other.z1),
+        }
+    }
+
     /// Every chunk whose mesh uses one of these vertices, or a neighbour of one.
     /// Neighbours count too, because a vertex's normal comes from its neighbours' heights.
     pub fn touched_chunks(&self) -> impl Iterator<Item = (usize, usize)> + use<> {
