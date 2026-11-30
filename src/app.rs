@@ -346,6 +346,11 @@ impl State {
                             "chunks: {} / {}, LODs {:?}",
                             t.chunks_drawn, t.chunks_total, t.chunks_per_lod
                         ));
+                        let o = &render_stats.objects;
+                        ui.label(format!(
+                            "objects: {} / {} in {} draws",
+                            o.drawn, o.total, o.draw_calls
+                        ));
                         ui.label(format!(
                             "triangles: {}k terrain, {}k horizon",
                             t.triangles / 1000,

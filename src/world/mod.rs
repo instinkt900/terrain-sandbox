@@ -79,7 +79,16 @@ impl World {
     }
 
     /// Load a saved tile, or make it from noise if it was never saved.
+    /// A tile with no objects gets some scattered on it (until chapter 15 saves them).
     pub fn load_tile(&self, coord: TileCoord) -> anyhow::Result<TerrainTile> {
+        let mut tile = self.load_terrain(coord)?;
+        if tile.objects.is_empty() {
+            crate::objects::scatter::scatter(&mut tile, coord, self.info.seed);
+        }
+        Ok(tile)
+    }
+
+    fn load_terrain(&self, coord: TileCoord) -> anyhow::Result<TerrainTile> {
         let path = self.tile_path(coord);
         if !path.exists() {
             return Ok(TerrainTile::generate(self.info.seed, coord));

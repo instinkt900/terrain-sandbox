@@ -1,0 +1,213 @@
+//! Simple procedural models, so the tutorial needs no downloads.
+//! `cargo run --bin make_assets` writes them to `assets/models/` as .glb files.
+
+use std::f32::consts::TAU;
+
+use glam::{Mat4, Vec3};
+
+use super::mesh::{MeshData, MeshVertex};
+use crate::terrain::noise;
+
+fn vertex(p: Vec3, n: Vec3, color: Vec3) -> MeshVertex {
+    MeshVertex {
+        position: p.to_array(),
+        normal: n.normalize().to_array(),
+        color: color.to_array(),
+    }
+}
+
+/// A cone (or a cylinder, if `top_radius` = `radius`) standing on y = 0, with flat shading
+/// on the sides: each side face has its own vertices.
+pub fn frustum(radius: f32, top_radius: f32, height: f32, sides: u32, color: Vec3) -> MeshData {
+    let mut mesh = MeshData::default();
+    let ring = |i: u32, r: f32, y: f32| {
+        let a = i as f32 / sides as f32 * TAU;
+        Vec3::new(a.cos() * r, y, -a.sin() * r)
+    };
+    for i in 0..sides {
+        let (b0, b1) = (ring(i, radius, 0.0), ring(i + 1, radius, 0.0));
+        let (t0, t1) = (ring(i, top_radius, height), ring(i + 1, top_radius, height));
+        let n = (b1 - b0).cross(t0 - b0);
+        let base = mesh.vertices.len() as u32;
+        for p in [b0, b1, t1, t0] {
+            mesh.vertices.push(vertex(p, n, color));
+        }
+        mesh.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    mesh
+}
+
+/// A sphere made by splitting an icosahedron's faces, pushed in and out by noise.
+/// Flat shaded, so it looks faceted, like low-poly models.
+pub fn lumpy_sphere(radius: f32, detail: u32, lumpiness: f32, seed: u32, color: Vec3) -> MeshData {
+    let t = (1.0 + 5f32.sqrt()) / 2.0;
+    let mut points: Vec<Vec3> = [
+        (-1.0, t, 0.0),
+        (1.0, t, 0.0),
+        (-1.0, -t, 0.0),
+        (1.0, -t, 0.0),
+        (0.0, -1.0, t),
+        (0.0, 1.0, t),
+        (0.0, -1.0, -t),
+        (0.0, 1.0, -t),
+        (t, 0.0, -1.0),
+        (t, 0.0, 1.0),
+        (-t, 0.0, -1.0),
+        (-t, 0.0, 1.0),
+    ]
+    .iter()
+    .map(|&(x, y, z)| Vec3::new(x, y, z).normalize())
+    .collect();
+    let mut faces: Vec<[usize; 3]> = vec![
+        [0, 11, 5],
+        [0, 5, 1],
+        [0, 1, 7],
+        [0, 7, 10],
+        [0, 10, 11],
+        [1, 5, 9],
+        [5, 11, 4],
+        [11, 10, 2],
+        [10, 7, 6],
+        [7, 1, 8],
+        [3, 9, 4],
+        [3, 4, 2],
+        [3, 2, 6],
+        [3, 6, 8],
+        [3, 8, 9],
+        [4, 9, 5],
+        [2, 4, 11],
+        [6, 2, 10],
+        [8, 6, 7],
+        [9, 8, 1],
+    ];
+    for _ in 0..detail {
+        let mut next = Vec::with_capacity(faces.len() * 4);
+        for [a, b, c] in faces {
+            let mut mid = |i: usize, j: usize| {
+                points.push(((points[i] + points[j]) * 0.5).normalize());
+                points.len() - 1
+            };
+            let (ab, bc, ca) = (mid(a, b), mid(b, c), mid(c, a));
+            next.extend_from_slice(&[[a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]]);
+        }
+        faces = next;
+    }
+    let shaped: Vec<Vec3> = points
+        .iter()
+        .map(|&p| {
+            let bump = noise::fbm(p.x * 2.0 + p.y * 3.0, p.z * 2.0 - p.y, seed, 3);
+            p * radius * (1.0 + bump * lumpiness)
+        })
+        .collect();
+    let mut mesh = MeshData::default();
+    for [a, b, c] in faces {
+        let (pa, pb, pc) = (shaped[a], shaped[b], shaped[c]);
+        let n = (pb - pa).cross(pc - pa);
+        let base = mesh.vertices.len() as u32;
+        for p in [pa, pb, pc] {
+            mesh.vertices.push(vertex(p, n, color));
+        }
+        mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+    mesh
+}
+
+const BARK: Vec3 = Vec3::new(0.18, 0.10, 0.05);
+const NEEDLES: Vec3 = Vec3::new(0.05, 0.16, 0.06);
+const LEAVES: Vec3 = Vec3::new(0.10, 0.25, 0.05);
+const STONE: Vec3 = Vec3::new(0.30, 0.29, 0.27);
+
+/// The models `make_assets` writes, by name.
+pub fn all_models() -> Vec<(&'static str, MeshData)> {
+    vec![
+        ("tree_pine", pine()),
+        ("tree_round", round_tree()),
+        ("rock", rock()),
+        ("bush", bush()),
+    ]
+}
+
+pub fn pine() -> MeshData {
+    let mut tree = frustum(0.25, 0.15, 2.0, 7, BARK);
+    for (i, (r, h, y)) in [(2.2, 3.0, 1.5), (1.7, 2.6, 3.2), (1.1, 2.2, 4.8)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut layer = frustum(r, 0.0, h, 8, NEEDLES);
+        layer.transform(Mat4::from_rotation_translation(
+            glam::Quat::from_rotation_y(i as f32 * 0.4),
+            Vec3::new(0.0, y, 0.0),
+        ));
+        tree.append(&layer);
+    }
+    tree
+}
+
+pub fn round_tree() -> MeshData {
+    let mut tree = frustum(0.3, 0.2, 3.0, 7, BARK);
+    let mut crown = lumpy_sphere(2.2, 1, 0.25, 11, LEAVES);
+    crown.transform(Mat4::from_translation(Vec3::new(0.0, 4.2, 0.0)));
+    tree.append(&crown);
+    tree
+}
+
+pub fn rock() -> MeshData {
+    let mut rock = lumpy_sphere(1.0, 1, 0.35, 5, STONE);
+    // Wider than tall, and sunk a little into the ground.
+    rock.transform(Mat4::from_scale_rotation_translation(
+        Vec3::new(1.3, 0.8, 1.0),
+        glam::Quat::IDENTITY,
+        Vec3::new(0.0, 0.3, 0.0),
+    ));
+    rock
+}
+
+pub fn bush() -> MeshData {
+    let mut bush = lumpy_sphere(0.8, 1, 0.3, 21, LEAVES);
+    bush.transform(Mat4::from_scale_rotation_translation(
+        Vec3::new(1.0, 0.7, 1.0),
+        glam::Quat::IDENTITY,
+        Vec3::new(0.0, 0.4, 0.0),
+    ));
+    bush
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every triangle must face away from `inside(centroid)`, a point inside the shape.
+    fn assert_faces_out(mesh: &MeshData, inside: impl Fn(Vec3) -> Vec3) {
+        for tri in mesh.indices.chunks(3) {
+            let [a, b, c] =
+                [tri[0], tri[1], tri[2]].map(|i| Vec3::from(mesh.vertices[i as usize].position));
+            let face_normal = (b - a).cross(c - a);
+            let centroid = (a + b + c) / 3.0;
+            assert!(
+                face_normal.dot(centroid - inside(centroid)) > 0.0,
+                "triangle {tri:?} faces in"
+            );
+        }
+    }
+
+    #[test]
+    fn spheres_face_outward() {
+        // Lumpy, but still around the origin.
+        assert_faces_out(&lumpy_sphere(1.0, 2, 0.3, 7, Vec3::ONE), |_| Vec3::ZERO);
+    }
+
+    #[test]
+    fn cones_face_outward() {
+        // The point on the axis at the same height is inside.
+        assert_faces_out(&frustum(1.0, 0.3, 2.0, 7, Vec3::ONE), |p| {
+            Vec3::new(0.0, p.y, 0.0)
+        });
+    }
+
+    #[test]
+    fn icosphere_detail_levels() {
+        assert_eq!(lumpy_sphere(1.0, 0, 0.0, 1, Vec3::ONE).triangle_count(), 20);
+        assert_eq!(lumpy_sphere(1.0, 1, 0.0, 1, Vec3::ONE).triangle_count(), 80);
+    }
+}
