@@ -10,7 +10,8 @@ use crate::math::Aabb;
 use crate::objects::ObjectInstance;
 use crate::world::TileCoord;
 use crate::world::consts::{
-    CHUNK_CELLS, CHUNK_SIZE, CHUNKS_PER_TILE, TILE_SIZE, TILE_VERTS, VERTEX_SPACING, WEIGHT_RES,
+    CHUNK_CELLS, CHUNK_SIZE, CHUNKS_PER_TILE, HOLE_CELLS, TILE_SIZE, TILE_VERTS, VERTEX_SPACING,
+    WEIGHT_RES,
 };
 
 pub struct TerrainTile {
@@ -23,6 +24,8 @@ pub struct TerrainTile {
     pub zones: Vec<u8>,
     /// Water surface height of each chunk, if it has water.
     pub water: Vec<Option<f32>>,
+    /// Holes of each chunk: 64 bits, bit `hz * 8 + hx` set where the 2 m cell (hx, hz) is a hole.
+    pub holes: Vec<u64>,
 }
 
 impl TerrainTile {
@@ -39,6 +42,7 @@ impl TerrainTile {
             objects: Vec::new(),
             zones: vec![0; CHUNKS_PER_TILE * CHUNKS_PER_TILE],
             water: vec![None; CHUNKS_PER_TILE * CHUNKS_PER_TILE],
+            holes: vec![0; CHUNKS_PER_TILE * CHUNKS_PER_TILE],
         };
         tile.auto_paint(seed, (ox, oz));
         tile
@@ -52,6 +56,7 @@ impl TerrainTile {
             objects: Vec::new(),
             zones: vec![0; CHUNKS_PER_TILE * CHUNKS_PER_TILE],
             water: vec![None; CHUNKS_PER_TILE * CHUNKS_PER_TILE],
+            holes: vec![0; CHUNKS_PER_TILE * CHUNKS_PER_TILE],
         }
     }
 
@@ -77,6 +82,16 @@ impl TerrainTile {
     pub fn water_at(&self, x: f32, z: f32) -> Option<f32> {
         let cell = |v: f32| ((v / CHUNK_SIZE) as usize).min(CHUNKS_PER_TILE - 1);
         self.water[Self::chunk_index(cell(x), cell(z))]
+    }
+
+    /// Is the point (tile space) inside a hole?
+    pub fn is_hole(&self, x: f32, z: f32) -> bool {
+        let cell = CHUNK_SIZE / HOLE_CELLS as f32; // 2 m
+        let last = CHUNKS_PER_TILE * HOLE_CELLS - 1;
+        let hx = ((x / cell) as usize).min(last);
+        let hz = ((z / cell) as usize).min(last);
+        let bits = self.holes[Self::chunk_index(hx / HOLE_CELLS, hz / HOLE_CELLS)];
+        bits & hole_bit(hx % HOLE_CELLS, hz % HOLE_CELLS) != 0
     }
 
     /// The opposite of `chunk_index`.
@@ -148,6 +163,11 @@ impl TerrainTile {
     }
 }
 
+/// The bit for hole cell (hx, hz) of a chunk, each 0..8.
+pub fn hole_bit(hx: usize, hz: usize) -> u64 {
+    1 << (hz * HOLE_CELLS + hx)
+}
+
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -183,6 +203,16 @@ mod tests {
         let cliff = tile.ground_weights(128.0, 40.0, 1, (0.0, 0.0));
         assert_eq!(flat[2], 0, "no rock on flat ground: {flat:?}");
         assert!(cliff[2] > 200, "rock on the cliff: {cliff:?}");
+    }
+
+    #[test]
+    fn holes_are_found_by_position() {
+        let mut tile = TerrainTile::flat();
+        // Chunk (1, 0), hole cell (3, 2): x 16 + 6..8, z 4..6.
+        tile.holes[TerrainTile::chunk_index(1, 0)] |= hole_bit(3, 2);
+        assert!(tile.is_hole(23.0, 5.0));
+        assert!(!tile.is_hole(21.0, 5.0));
+        assert!(!tile.is_hole(23.0, 7.0));
     }
 
     #[test]

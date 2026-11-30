@@ -21,6 +21,8 @@ pub struct Changed {
     pub zones: bool,
     /// The tile's water changed.
     pub water: bool,
+    /// The tile's holes changed.
+    pub holes: bool,
 }
 
 impl Changed {
@@ -248,6 +250,37 @@ impl Edit for WaterEdit {
     }
     fn name(&self) -> &'static str {
         "water"
+    }
+}
+
+/// A hole stroke on one tile: each chunk's hole mask, before and after.
+pub struct HoleEdit {
+    pub coord: TileCoord,
+    pub before: Vec<u64>,
+    pub after: Vec<u64>,
+}
+
+impl HoleEdit {
+    fn write(&self, tiles: &mut TileMap, holes: &[u64]) -> TileChanges {
+        with_tile(tiles, self.coord, |tile| {
+            tile.holes = holes.to_vec();
+            Changed {
+                holes: true,
+                ..Default::default()
+            }
+        })
+    }
+}
+
+impl Edit for HoleEdit {
+    fn undo(&self, tiles: &mut TileMap) -> TileChanges {
+        self.write(tiles, &self.before)
+    }
+    fn redo(&self, tiles: &mut TileMap) -> TileChanges {
+        self.write(tiles, &self.after)
+    }
+    fn name(&self) -> &'static str {
+        "holes"
     }
 }
 

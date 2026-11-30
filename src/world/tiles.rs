@@ -59,11 +59,15 @@ impl TileMap {
         self.tiles.get(&coord).map(|t| &t.tile)
     }
 
-    /// Ground height at a world position, if that tile is loaded.
+    /// Ground height at a world position, if that tile is loaded and there is no hole there.
     pub fn height_at(&self, x: f32, z: f32) -> Option<f32> {
         let coord = TileCoord::at(x, z);
         let (ox, oz) = coord.origin();
-        Some(self.get(coord)?.heights.sample(x - ox, z - oz))
+        let tile = self.get(coord)?;
+        if tile.is_hole(x - ox, z - oz) {
+            return None; // picking rays go through holes
+        }
+        Some(tile.heights.sample(x - ox, z - oz))
     }
 
     /// The water surface height at a world position, if there is water there.
@@ -183,6 +187,16 @@ mod tests {
             None,
             "tile (-1, 0) is not loaded"
         );
+    }
+
+    #[test]
+    fn height_at_sees_through_holes() {
+        let a = TileCoord { x: 0, z: 0 };
+        let mut map = map_with(&[a]);
+        let tile = &mut map.tiles.get_mut(&a).unwrap().tile;
+        tile.holes[0] |= crate::terrain::tile::hole_bit(0, 0); // x, z 0..2
+        assert_eq!(map.height_at(1.0, 1.0), None);
+        assert_eq!(map.height_at(3.0, 1.0), Some(0.0));
     }
 
     #[test]
