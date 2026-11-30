@@ -11,6 +11,7 @@ pub mod physics;
 pub mod renderer;
 pub mod screenshot;
 pub mod shader;
+pub mod shadow;
 pub mod sky;
 pub mod terrain;
 pub mod ui;

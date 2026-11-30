@@ -12,6 +12,7 @@ use crate::gpu::Gpu;
 use crate::math::Frustum;
 use crate::objects::library::ModelLibrary;
 use crate::objects::pass::{ObjectPass, ObjectStats};
+use crate::shadow::ShadowMap;
 use crate::sky::light::{LightProfile, sun_direction};
 use crate::sky::pass::{HDR_FORMAT, SkyPass, TonemapPass};
 use crate::terrain::heightmap::Heightmap;
@@ -68,6 +69,9 @@ pub struct Renderer {
     tonemap: TonemapPass,
     /// The scene is drawn here, then tonemapped to the output.
     hdr_view: wgpu::TextureView,
+    shadow_map: ShadowMap,
+    /// Draw sun shadows.
+    pub shadows: bool,
     /// Time of day, 0..24.
     pub hour: f32,
     pub light: LightProfile,
@@ -96,12 +100,19 @@ impl Renderer {
         horizon_heights: Vec<f32>,
         library: &ModelLibrary,
     ) -> anyhow::Result<Self> {
-        let globals = Globals::new(&gpu.device);
+        let shadow_map = ShadowMap::new(&gpu.device, 2048, 120.0);
+        let globals = Globals::new(&gpu.device, &shadow_map.view);
         let format = HDR_FORMAT;
-        let terrain = TerrainPass::new(gpu, format, &globals.layout)?;
+        let terrain = TerrainPass::new(gpu, format, &globals.layout, &globals.shadow_layout)?;
         let horizon = HorizonPass::new(gpu, format, &globals.layout, horizon_heights)?;
         let debug = DebugDraw::new(&gpu.device, format, &globals.layout)?;
-        let objects = ObjectPass::new(gpu, format, &globals.layout, library)?;
+        let objects = ObjectPass::new(
+            gpu,
+            format,
+            &globals.layout,
+            &globals.shadow_layout,
+            library,
+        )?;
         let cover = CoverPass::new(gpu, format, &globals.layout, 1)?;
         let sky = SkyPass::new(&gpu.device, &globals.layout)?;
         let hdr_view = create_hdr_target(gpu, width, height);
@@ -115,6 +126,8 @@ impl Renderer {
             sky,
             tonemap,
             hdr_view,
+            shadow_map,
+            shadows: true,
             hour: 10.0,
             light: LightProfile::load_default(),
             time: 0.0,
@@ -307,8 +320,15 @@ impl Renderer {
         let frustum = Frustum::from_view_proj(camera.view_projection(aspect));
         let view_proj = camera.view_projection_relative(aspect);
         let light = self.light.sample(self.hour);
-        let mut uniform =
-            GlobalsUniform::new(view_proj, camera.position, sun_direction(self.hour), &light);
+        let sun = sun_direction(self.hour);
+        let mut uniform = GlobalsUniform::new(view_proj, camera.position, sun, &light);
+        // No shadows from a sun that is (almost) down: they would be endless streaks.
+        let shadows = self.shadows && sun.y > 0.05;
+        if shadows {
+            let map = &self.shadow_map;
+            uniform.shadow_view_proj = map.view_projection(camera.position, sun).to_cols_array_2d();
+            uniform.shadow_params = [1.0 / map.size as f32, 0.15, 0.0, 1.0];
+        }
         if let Some((center, radius)) = self.brush_ring {
             uniform.brush = [center.x, center.z, radius, 1.0];
         }
@@ -317,8 +337,30 @@ impl Renderer {
         self.globals.update(&gpu.queue, &uniform);
         self.terrain.prepare(&gpu.queue, camera.position);
         self.debug.upload(&gpu.queue, camera.position);
-        let objects = self.objects.prepare(gpu, camera.position, &frustum);
+        let objects = self
+            .objects
+            .prepare(gpu, camera.position, &frustum, self.shadow_map.radius);
         let cover = self.cover.prepare(gpu, camera.position, &frustum);
+
+        if shadows {
+            // The shadow map first: depth only, from the sun.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow"),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_map.view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0), // an ordinary projection: 1 is far
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.globals.shadow_bind_group, &[]);
+            self.terrain
+                .draw_shadow(&mut pass, camera.position, self.shadow_map.radius);
+            self.objects.draw_shadow(&mut pass);
+        }
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene"),
@@ -430,5 +472,45 @@ mod tests {
             "{:?}",
             t.chunks_per_lod
         );
+    }
+
+    /// A rock floating over flat ground at noon: with shadows on, the picture is darker.
+    #[test]
+    fn a_floating_rock_casts_a_shadow() {
+        let gpu = pollster::block_on(Gpu::headless()).unwrap();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let coord = TileCoord { x: 0, z: 0 };
+        let mut tile = TerrainTile::flat();
+        tile.objects.push(crate::objects::ObjectInstance {
+            model: "rock".into(),
+            position: [128.0, 12.0, 136.0],
+            yaw: 0.0,
+            scale: 5.0,
+        });
+        let mut tiles = TileMap::default();
+        tiles.insert(coord, tile);
+        let mut library = ModelLibrary::default();
+        library.add("rock".into(), crate::objects::shapes::rock());
+        let mut renderer = Renderer::new(&gpu, format, 64, 64, flat_horizon(), &library).unwrap();
+        renderer.add_tile(&gpu, &tiles, coord);
+        renderer.hour = 12.0;
+        // Looking straight down from above the rock.
+        let camera = Camera {
+            position: Vec3::new(128.0, 32.0, 128.0),
+            pitch: -89f32.to_radians(),
+            ..Default::default()
+        };
+        let mut brightness = |shadows: bool| {
+            renderer.shadows = shadows;
+            let target = gpu.create_target(64, 64, format);
+            let view = target.create_view(&Default::default());
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            renderer.render(&gpu, &mut encoder, &view, &camera);
+            gpu.queue.submit([encoder.finish()]);
+            gpu.read_texture_rgba8(&target).iter().map(|&b| b as u64).sum::<u64>()
+        };
+        let lit = brightness(false);
+        let shadowed = brightness(true);
+        assert!(shadowed < lit * 97 / 100, "shadowed {shadowed} vs lit {lit}");
     }
 }

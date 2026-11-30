@@ -13,6 +13,7 @@ use super::tile::TerrainTile;
 use crate::gpu::{DEPTH_FORMAT, Gpu};
 use crate::math::{Aabb, Frustum};
 use crate::shader;
+use crate::shadow::SHADOW_FORMAT;
 use crate::world::TileCoord;
 use crate::world::consts::{CHUNKS_PER_TILE, VERTEX_SPACING, WEIGHT_RES};
 use crate::world::tiles::TileMap;
@@ -63,6 +64,9 @@ struct TileGpu {
 pub struct TerrainPass {
     pipeline: wgpu::RenderPipeline,
     pipeline_layout: wgpu::PipelineLayout,
+    /// Depth only, from the sun: draws into the shadow map.
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadow_layout: wgpu::PipelineLayout,
     target_format: wgpu::TextureFormat,
     /// Every chunk has the same grid, so all chunks share one index buffer.
     /// It holds every LOD level, one after the other.
@@ -76,13 +80,20 @@ pub struct TerrainPass {
 }
 
 impl TerrainPass {
+    /// `shadow_globals_layout`: the globals without the shadow map, for the shadow pass.
     pub fn new(
         gpu: &Gpu,
         target_format: wgpu::TextureFormat,
         globals_layout: &wgpu::BindGroupLayout,
+        shadow_globals_layout: &wgpu::BindGroupLayout,
     ) -> anyhow::Result<Self> {
         let device = &gpu.device;
         let material_layout = Self::material_layout(device);
+        let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("terrain shadow layout"),
+            bind_group_layouts: &[Some(shadow_globals_layout), Some(&material_layout)],
+            ..Default::default()
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("terrain layout"),
             bind_group_layouts: &[Some(globals_layout), Some(&material_layout)],
@@ -90,6 +101,7 @@ impl TerrainPass {
         });
         let source = shader::load_wgsl(SHADER).map_err(anyhow::Error::msg)?;
         let pipeline = Self::build_pipeline(device, &pipeline_layout, target_format, &source);
+        let shadow_pipeline = Self::build_shadow_pipeline(device, &shadow_layout, &source);
 
         let (indices, lod_ranges) = lod::all_lod_indices();
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -120,6 +132,8 @@ impl TerrainPass {
         Ok(Self {
             pipeline,
             pipeline_layout,
+            shadow_pipeline,
+            shadow_layout,
             target_format,
             index_buffer,
             lod_ranges,
@@ -357,6 +371,47 @@ impl TerrainPass {
         })
     }
 
+    fn build_shadow_pipeline(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        source: &str,
+    ) -> wgpu::RenderPipeline {
+        let shader = shader::create_module(device, SHADER, source);
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("terrain shadow pipeline"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow"),
+                buffers: &[Some(TerrainVertex::layout())],
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            // Both sides cast shadows: the terrain is a sheet, not a closed shape.
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: SHADOW_FORMAT,
+                depth_write_enabled: Some(true),
+                // An ordinary projection: nearer the sun is a smaller depth.
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                // Push the stored depth a little away from the sun, more on steep slopes:
+                // together with the normal offset, this stops surfaces shadowing themselves.
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
     pub fn reload_shader(&mut self, device: &wgpu::Device, name: &str) -> Result<(), String> {
         if !shader::affects(name, SHADER) {
             return Ok(());
@@ -364,6 +419,7 @@ impl TerrainPass {
         let source = shader::load_wgsl(SHADER)?;
         self.pipeline =
             Self::build_pipeline(device, &self.pipeline_layout, self.target_format, &source);
+        self.shadow_pipeline = Self::build_shadow_pipeline(device, &self.shadow_layout, &source);
         Ok(())
     }
 
@@ -406,6 +462,31 @@ impl TerrainPass {
             }
         }
         stats
+    }
+}
+
+impl TerrainPass {
+    /// Draw the chunks within `radius` of the camera into the shadow map.
+    /// Bind group 0 must be the globals *without* the shadow map.
+    pub fn draw_shadow(&self, pass: &mut wgpu::RenderPass<'_>, camera_pos: Vec3, radius: f32) {
+        pass.set_pipeline(&self.shadow_pipeline);
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        for tile in self.tiles.values() {
+            pass.set_bind_group(1, &tile.material, &[]);
+            for chunk in &tile.chunks {
+                let center = (chunk.bounds.min + chunk.bounds.max) * 0.5 + tile.origin;
+                let distance =
+                    Vec3::new(center.x - camera_pos.x, 0.0, center.z - camera_pos.z).length();
+                // A chunk is 16 m: its centre can be 11.3 m from a corner that is in range.
+                if distance > radius * std::f32::consts::SQRT_2 + 12.0 {
+                    continue;
+                }
+                // The same level of detail as the main pass, so the shadows fit the ground.
+                let level = lod::select_lod(center.distance(camera_pos));
+                pass.set_vertex_buffer(0, chunk.vertex_buffer.slice(..));
+                pass.draw_indexed(self.lod_ranges[level].clone(), 0, 0..1);
+            }
+        }
     }
 }
 

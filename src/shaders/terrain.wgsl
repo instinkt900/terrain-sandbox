@@ -79,7 +79,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         + textureSample(ground_textures, ground_sampler, uv, ids.z).rgb * w.z
         + textureSample(ground_textures, ground_sampler, uv, ids.w).rgb * w.w;
 
-    let lit = apply_fog(shade(albedo, n), in.relative);
+    let lit = apply_fog(shade(albedo, n, in.relative), in.relative);
     let world_xz = tile.origin.xz + in.local_pos.xz;
     return vec4<f32>(mix(lit, vec3<f32>(1.0, 0.85, 0.2), brush_ring(world_xz)), 1.0);
 }
@@ -90,4 +90,11 @@ fn brush_ring(pos: vec2<f32>) -> f32 {
     let width = fwidth(d) * 1.5; // metres per pixel here, times 1.5
     let ring = 1.0 - smoothstep(0.0, width, abs(d - globals.brush.z));
     return ring * globals.brush.w;
+}
+
+// Shadow pass: position only, from the sun's point of view. No fragment shader: depth only.
+@vertex
+fn vs_shadow(in: VertexIn) -> @builtin(position) vec4<f32> {
+    let relative = in.position + tile.offset.xyz;
+    return globals.shadow_view_proj * vec4<f32>(relative, 1.0);
 }

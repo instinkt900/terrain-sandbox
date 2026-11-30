@@ -21,12 +21,50 @@ struct Globals {
     sky_horizon: vec4<f32>,
     // x = exposure.
     exposure: vec4<f32>,
+    // The sun's view-projection, for positions relative to the camera.
+    shadow_view_proj: mat4x4<f32>,
+    // x = one shadow-map texel in UV, y = normal offset (metres), w = 1 if shadows are on.
+    shadow_params: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> globals: Globals;
+// Not available in the shadow pass itself (it writes the map): only fragment shaders use them.
+@group(0) @binding(1) var shadow_map: texture_depth_2d;
+@group(0) @binding(2) var shadow_sampler: sampler_comparison;
 
-// Sun (Lambert) plus a sky/ground ambient term, for a surface with normal `n`.
-fn shade(albedo: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    let sun = max(dot(n, globals.sun_dir.xyz), 0.0) * globals.sun_color.rgb;
+// How much sunlight reaches a point: 1 = full sun, 0 = in shadow.
+// `relative` = position - camera, `n` = surface normal.
+fn sun_visibility(relative: vec3<f32>, n: vec3<f32>) -> f32 {
+    if globals.shadow_params.w < 0.5 {
+        return 1.0;
+    }
+    // Move the point a little along its normal before the lookup: this stops a surface from
+    // shadowing itself ("shadow acne").
+    let p = globals.shadow_view_proj * vec4<f32>(relative + n * globals.shadow_params.y, 1.0);
+    let ndc = p.xyz / p.w;
+    if abs(ndc.x) >= 1.0 || abs(ndc.y) >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0 {
+        return 1.0; // outside the map: no shadow information, so lit
+    }
+    // Clip space y is up, texture v is down.
+    let uv = ndc.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    // 3 × 3 samples, each one already filtered: soft edges ("percentage-closer filtering").
+    var lit = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let offset = vec2<f32>(f32(x), f32(y)) * globals.shadow_params.x;
+            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + offset, ndc.z);
+        }
+    }
+    lit /= 9.0;
+    // Fade the shadows out towards the edge of the map, so there is no hard line.
+    let edge = max(abs(ndc.x), abs(ndc.y));
+    return mix(lit, 1.0, smoothstep(0.8, 1.0, edge));
+}
+
+// Sun (Lambert, with shadows) plus a sky/ground ambient term, for a surface with normal `n`
+// at `relative` = position - camera.
+fn shade(albedo: vec3<f32>, n: vec3<f32>, relative: vec3<f32>) -> vec3<f32> {
+    let facing = max(dot(n, globals.sun_dir.xyz), 0.0);
+    let sun = facing * sun_visibility(relative, n) * globals.sun_color.rgb;
     let ambient = mix(globals.ambient_ground.rgb, globals.ambient_sky.rgb, n.y * 0.5 + 0.5);
     return albedo * (sun + ambient);
 }

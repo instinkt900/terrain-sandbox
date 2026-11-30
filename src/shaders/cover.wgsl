@@ -50,5 +50,5 @@ fn vs_main(in: VertexIn) -> VertexOut {
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(apply_fog(shade(in.color, normalize(in.normal)), in.relative), 1.0);
+    return vec4<f32>(apply_fog(shade(in.color, normalize(in.normal), in.relative), in.relative), 1.0);
 }
