@@ -1,7 +1,6 @@
 //! The horizon: one low-detail mesh of the whole world, for where no tile is loaded.
 //! WoW does the same with its WDL files.
 
-use glam::Vec3;
 use wgpu::util::DeviceExt;
 
 use super::heightmap::Heightmap;
@@ -233,15 +232,5 @@ impl HorizonPass {
 
     pub fn triangle_count(&self) -> usize {
         self.index_count as usize / 3
-    }
-
-    /// For tests: the world position of horizon vertex (x, z).
-    pub fn vertex_position(&self, x: usize, z: usize) -> Vec3 {
-        let start = Self::start();
-        Vec3::new(
-            start + x as f32 * HORIZON_SPACING,
-            self.heights.get(x as isize, z as isize),
-            start + z as f32 * HORIZON_SPACING,
-        )
     }
 }
