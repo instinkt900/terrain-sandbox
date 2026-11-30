@@ -6,6 +6,7 @@ use glam::Vec3;
 use wgpu::util::DeviceExt;
 
 use super::layers::ChunkLayers;
+use super::lod::{self, LOD_LEVELS};
 use super::mesh::{self, TerrainVertex};
 use super::textures;
 use super::tile::TerrainTile;
@@ -13,7 +14,7 @@ use crate::gpu::{DEPTH_FORMAT, Gpu};
 use crate::math::{Aabb, Frustum};
 use crate::shader;
 use crate::world::TileCoord;
-use crate::world::consts::{CHUNK_VERTS, CHUNKS_PER_TILE, VERTEX_SPACING, WEIGHT_RES};
+use crate::world::consts::{CHUNKS_PER_TILE, VERTEX_SPACING, WEIGHT_RES};
 use crate::world::tiles::TileMap;
 
 const SHADER: &str = "terrain.wgsl";
@@ -29,6 +30,15 @@ struct TileUniform {
     offset: [f32; 4],
     /// xz = tile corner in world space.
     origin: [f32; 4],
+}
+
+/// What `TerrainPass::draw` did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DrawStats {
+    pub chunks_drawn: usize,
+    pub chunks_total: usize,
+    pub chunks_per_lod: [usize; LOD_LEVELS],
+    pub triangles: usize,
 }
 
 /// The GPU side of one chunk.
@@ -55,8 +65,9 @@ pub struct TerrainPass {
     pipeline_layout: wgpu::PipelineLayout,
     target_format: wgpu::TextureFormat,
     /// Every chunk has the same grid, so all chunks share one index buffer.
+    /// It holds every LOD level, one after the other.
     index_buffer: wgpu::Buffer,
-    index_count: u32,
+    lod_ranges: [std::ops::Range<u32>; LOD_LEVELS],
     material_layout: wgpu::BindGroupLayout,
     ground_view: wgpu::TextureView,
     ground_sampler: wgpu::Sampler,
@@ -80,7 +91,7 @@ impl TerrainPass {
         let source = shader::load_wgsl(SHADER).map_err(anyhow::Error::msg)?;
         let pipeline = Self::build_pipeline(device, &pipeline_layout, target_format, &source);
 
-        let indices = mesh::grid_indices(CHUNK_VERTS as u32);
+        let (indices, lod_ranges) = lod::all_lod_indices();
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("chunk indices"),
             contents: bytemuck::cast_slice(&indices),
@@ -111,7 +122,7 @@ impl TerrainPass {
             pipeline_layout,
             target_format,
             index_buffer,
-            index_count: indices.len() as u32,
+            lod_ranges,
             material_layout,
             ground_view: textures::create_ground_array(gpu),
             ground_sampler,
@@ -170,7 +181,8 @@ impl TerrainPass {
             for cx in 0..CHUNKS_PER_TILE {
                 let (x0, z0) = TerrainTile::chunk_origin(cx, cz);
                 let height = |x, z| tiles.vertex_height(coord, x, z);
-                let vertices = mesh::chunk_vertices(height, VERTEX_SPACING, x0, z0);
+                let mut vertices = mesh::chunk_vertices(height, VERTEX_SPACING, x0, z0);
+                lod::add_skirts(&mut vertices);
                 let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("chunk vertices"),
                     contents: bytemuck::cast_slice(&vertices),
@@ -274,7 +286,8 @@ impl TerrainPass {
         };
         let (x0, z0) = TerrainTile::chunk_origin(cx, cz);
         let height = |x, z| tiles.vertex_height(coord, x, z);
-        let vertices = mesh::chunk_vertices(height, VERTEX_SPACING, x0, z0);
+        let mut vertices = mesh::chunk_vertices(height, VERTEX_SPACING, x0, z0);
+        lod::add_skirts(&mut vertices);
         let chunk = &mut gpu_tile.chunks[TerrainTile::chunk_index(cx, cz)];
         queue.write_buffer(&chunk.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
         chunk.bounds = tile.chunk_bounds(cx, cz);
@@ -358,16 +371,21 @@ impl TerrainPass {
         self.tiles.len()
     }
 
-    /// Draw the chunks inside the frustum (world space). Returns (chunks drawn, chunks loaded).
-    /// Expects bind group 0 (globals) to be set already.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, frustum: &Frustum) -> (usize, usize) {
+    /// Draw the chunks inside the frustum (world space), each at the LOD for its distance
+    /// from the camera. Expects bind group 0 (globals) to be set already.
+    pub fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        frustum: &Frustum,
+        camera_pos: Vec3,
+    ) -> DrawStats {
         pass.set_pipeline(&self.pipeline);
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        let (mut drawn, mut total) = (0, 0);
+        let mut stats = DrawStats::default();
         for tile in self.tiles.values() {
             pass.set_bind_group(1, &tile.material, &[]);
             for (index, chunk) in tile.chunks.iter().enumerate() {
-                total += 1;
+                stats.chunks_total += 1;
                 let world_bounds = Aabb::new(
                     chunk.bounds.min + tile.origin,
                     chunk.bounds.max + tile.origin,
@@ -375,15 +393,19 @@ impl TerrainPass {
                 if !frustum.intersects(&world_bounds) {
                     continue;
                 }
+                let level = lod::select_lod(world_bounds.center().distance(camera_pos));
+                let range = self.lod_ranges[level].clone();
                 pass.set_vertex_buffer(0, chunk.vertex_buffer.slice(..));
+                stats.triangles += (range.end - range.start) as usize / 3;
                 // One instance, numbered with the chunk index: the shader reads it as
                 // @builtin(instance_index) to find the chunk's layers.
                 let i = index as u32;
-                pass.draw_indexed(0..self.index_count, 0, i..i + 1);
-                drawn += 1;
+                pass.draw_indexed(range, 0, i..i + 1);
+                stats.chunks_drawn += 1;
+                stats.chunks_per_lod[level] += 1;
             }
         }
-        (drawn, total)
+        stats
     }
 }
 

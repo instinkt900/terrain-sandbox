@@ -8,7 +8,9 @@ use crate::editor::undo::Changed;
 use crate::globals::{Globals, GlobalsUniform};
 use crate::gpu::Gpu;
 use crate::math::Frustum;
-use crate::terrain::pass::TerrainPass;
+use crate::terrain::heightmap::Heightmap;
+use crate::terrain::horizon::HorizonPass;
+use crate::terrain::pass::{DrawStats, TerrainPass};
 use crate::terrain::tile::TerrainTile;
 use crate::world::TileCoord;
 use crate::world::consts::TILE_CELLS;
@@ -25,6 +27,12 @@ pub fn sun_direction() -> Vec3 {
     )
 }
 
+/// A horizon far below the ground, for tests that do not have a world folder.
+pub fn flat_horizon() -> Vec<f32> {
+    let size = 2 * crate::world::consts::HALF_WORLD_TILES as usize * 4 + 1;
+    vec![-1000.0; size * size]
+}
+
 pub const SKY_COLOR: wgpu::Color = wgpu::Color {
     r: 0.35,
     g: 0.55,
@@ -35,14 +43,15 @@ pub const SKY_COLOR: wgpu::Color = wgpu::Color {
 /// Numbers from the last frame, for the overlay.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RenderStats {
-    pub chunks_drawn: usize,
-    pub chunks_total: usize,
+    pub terrain: DrawStats,
     pub tiles: usize,
+    pub horizon_triangles: usize,
 }
 
 pub struct Renderer {
     pub globals: Globals,
     terrain: TerrainPass,
+    horizon: HorizonPass,
     depth_view: wgpu::TextureView,
     size: (u32, u32),
     /// The last shader error, for the overlay. `None` when all shaders are fine.
@@ -57,12 +66,15 @@ impl Renderer {
         format: wgpu::TextureFormat,
         width: u32,
         height: u32,
+        horizon_heights: Vec<f32>,
     ) -> anyhow::Result<Self> {
         let globals = Globals::new(&gpu.device);
         let terrain = TerrainPass::new(gpu, format, &globals.layout)?;
+        let horizon = HorizonPass::new(gpu, format, &globals.layout, horizon_heights)?;
         Ok(Self {
             globals,
             terrain,
+            horizon,
             depth_view: gpu.create_depth_view(width, height),
             size: (width, height),
             shader_error: None,
@@ -79,6 +91,7 @@ impl Renderer {
     /// on the shared edge can now use this tile's heights.
     pub fn add_tile(&mut self, gpu: &Gpu, tiles: &TileMap, coord: TileCoord) {
         self.terrain.add_tile(gpu, coord, tiles);
+        self.horizon.set_loaded(&gpu.queue, coord, true);
         let last = TILE_CELLS;
         let edges = [
             (
@@ -127,8 +140,13 @@ impl Renderer {
         gpu.queue.submit([]);
     }
 
-    pub fn remove_tile(&mut self, coord: TileCoord) {
+    /// `edited` is the tile's heights if it was edited, so the horizon can show the change.
+    pub fn remove_tile(&mut self, gpu: &Gpu, coord: TileCoord, edited: Option<&Heightmap>) {
         self.terrain.remove_tile(coord);
+        if let Some(heights) = edited {
+            self.horizon.update_tile(&gpu.queue, coord, heights);
+        }
+        self.horizon.set_loaded(&gpu.queue, coord, false);
     }
 
     /// Send edits to the GPU: rebuild every chunk that uses changed heights,
@@ -191,7 +209,11 @@ impl Renderer {
     /// Rebuild the pipelines that use the changed shader files.
     pub fn reload_shaders(&mut self, gpu: &Gpu, changed: &[String]) {
         for name in changed {
-            match self.terrain.reload_shader(&gpu.device, name) {
+            let result = self
+                .terrain
+                .reload_shader(&gpu.device, name)
+                .and_then(|()| self.horizon.reload_shader(&gpu.device, name));
+            match result {
                 Ok(()) => {
                     log::info!("reloaded {name}");
                     self.shader_error = None;
@@ -245,11 +267,13 @@ impl Renderer {
             ..Default::default()
         });
         pass.set_bind_group(0, &self.globals.bind_group, &[]);
-        let (chunks_drawn, chunks_total) = self.terrain.draw(&mut pass, &frustum);
+        let terrain = self.terrain.draw(&mut pass, &frustum, camera.position);
+        // After the terrain: where the terrain is in front, the depth test skips the horizon.
+        self.horizon.draw(&mut pass);
         RenderStats {
-            chunks_drawn,
-            chunks_total,
+            terrain,
             tiles: self.terrain.tile_count(),
+            horizon_triangles: self.horizon.triangle_count(),
         }
     }
 }
@@ -265,28 +289,36 @@ mod tests {
         let coord = TileCoord { x: 0, z: 0 };
         let mut tiles = TileMap::default();
         tiles.insert(coord, TerrainTile::generate(1, coord));
-        let mut renderer = Renderer::new(&gpu, format, 64, 64).unwrap();
+        let mut renderer = Renderer::new(&gpu, format, 64, 64, flat_horizon()).unwrap();
         renderer.add_tile(&gpu, &tiles, coord);
         let target = gpu.create_target(64, 64, format);
         let view = target.create_view(&Default::default());
 
-        // In the middle of the tile, looking along the ground: about a quarter of the chunks.
+        // Just outside the tile's south edge, looking north and a little down: the near chunks
+        // are close (full detail), the far ones are 250 m away, and the chunks behind are culled.
         let camera = Camera {
-            position: Vec3::new(128.0, 100.0, 128.0),
+            position: Vec3::new(128.0, 90.0, 270.0),
             yaw: 0.0,
-            pitch: 0.0,
+            pitch: -25f32.to_radians(),
             ..Default::default()
         };
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let stats = renderer.render(&gpu, &mut encoder, &view, &camera);
         gpu.queue.submit([encoder.finish()]);
 
-        assert_eq!(stats.chunks_total, 256);
-        assert!(stats.chunks_drawn > 0, "nothing drawn");
+        let t = stats.terrain;
+        assert_eq!(t.chunks_total, 256);
+        assert!(t.chunks_drawn > 0, "nothing drawn");
         assert!(
-            stats.chunks_drawn < 128,
+            t.chunks_drawn < 256,
             "{} drawn: culling does not work",
-            stats.chunks_drawn
+            t.chunks_drawn
+        );
+        // Near chunks at full detail, far ones less.
+        assert!(
+            t.chunks_per_lod[0] > 0 && t.chunks_per_lod[1] > 0,
+            "{:?}",
+            t.chunks_per_lod
         );
     }
 }

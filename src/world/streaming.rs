@@ -8,13 +8,16 @@ use glam::Vec3;
 
 use super::tiles::TileMap;
 use super::{TileCoord, World};
+use crate::terrain::heightmap::Heightmap;
 use crate::terrain::tile::TerrainTile;
 
 /// What `Streamer::update` did this frame, for the renderer.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Default)]
 pub struct StreamEvents {
     pub loaded: Vec<TileCoord>,
     pub unloaded: Vec<TileCoord>,
+    /// Unloaded tiles that had edits, with their heights (for the horizon mesh).
+    pub unloaded_edits: Vec<(TileCoord, Heightmap)>,
 }
 
 /// Work for the loader thread.
@@ -145,6 +148,9 @@ impl Streamer {
         for coord in far {
             let loaded = tiles.tiles.remove(&coord).expect("listed above");
             if loaded.unsaved {
+                events
+                    .unloaded_edits
+                    .push((coord, loaded.tile.heights.clone()));
                 self.save(coord, loaded.tile);
             }
             events.unloaded.push(coord);
