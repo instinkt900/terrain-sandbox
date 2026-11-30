@@ -13,7 +13,7 @@ use crate::math::Frustum;
 use crate::objects::library::ModelLibrary;
 use crate::objects::pass::{ObjectPass, ObjectStats};
 use crate::shadow::ShadowMap;
-use crate::sky::light::{LightProfile, sun_direction};
+use crate::sky::light::{LightKey, LightProfile, sun_direction};
 use crate::sky::pass::{HDR_FORMAT, SkyPass, TonemapPass};
 use crate::terrain::heightmap::Heightmap;
 use crate::terrain::horizon::HorizonPass;
@@ -22,6 +22,7 @@ use crate::terrain::tile::TerrainTile;
 use crate::world::TileCoord;
 use crate::world::consts::TILE_CELLS;
 use crate::world::tiles::TileMap;
+use crate::zones::Weather;
 
 /// A horizon far below the ground, for tests that do not have a world folder.
 pub fn flat_horizon() -> Vec<f32> {
@@ -74,11 +75,16 @@ pub struct Renderer {
     pub shadows: bool,
     /// Time of day, 0..24.
     pub hour: f32,
-    pub light: LightProfile,
+    /// The light to draw with, already blended for the camera's zone (see `zones::ZoneSet`).
+    pub light: LightKey,
+    /// The weather: wind strength and fog thickness here, rain and snow in chapter 21.
+    pub weather: Weather,
+    /// Show each chunk's zone as a colour (the editor's Zones mode).
+    pub show_zones: bool,
     /// Seconds since start, for animation (wind).
     pub time: f32,
-    /// Wind strength (0..1) and direction (x, z).
-    pub wind: (f32, glam::Vec2),
+    /// Wind direction (x, z). The strength comes from the weather.
+    pub wind_dir: glam::Vec2,
     /// Boxes to draw this frame: push to `debug.boxes` before `render`.
     pub debug: DebugDraw,
     depth_view: wgpu::TextureView,
@@ -129,9 +135,15 @@ impl Renderer {
             shadow_map,
             shadows: true,
             hour: 10.0,
-            light: LightProfile::load_default(),
+            light: LightProfile::built_in().sample(10.0),
+            weather: Weather {
+                fog_scale: 1.0,
+                wind: 0.5,
+                ..Default::default()
+            },
+            show_zones: false,
             time: 0.0,
-            wind: (0.5, glam::Vec2::new(0.8, 0.6)),
+            wind_dir: glam::Vec2::new(0.8, 0.6),
             debug,
             depth_view: gpu.create_depth_view(width, height),
             size: (width, height),
@@ -262,6 +274,9 @@ impl Renderer {
                 if changed.objects {
                     self.objects.set_tile(*coord, &tile.objects);
                 }
+                if changed.zones {
+                    self.terrain.set_zones(*coord, &tile.zones);
+                }
                 for &(cx, cz) in &changed.layers {
                     let layers = &tile.layers[TerrainTile::chunk_index(cx, cz)];
                     self.terrain
@@ -319,7 +334,10 @@ impl Renderer {
         // Culling works in world space; the shaders work relative to the camera.
         let frustum = Frustum::from_view_proj(camera.view_projection(aspect));
         let view_proj = camera.view_projection_relative(aspect);
-        let light = self.light.sample(self.hour);
+        let light = LightKey {
+            fog_density: self.light.fog_density * self.weather.fog_scale,
+            ..self.light
+        };
         let sun = sun_direction(self.hour);
         let mut uniform = GlobalsUniform::new(view_proj, camera.position, sun, &light);
         // No shadows from a sun that is (almost) down: they would be endless streaks.
@@ -332,8 +350,9 @@ impl Renderer {
         if let Some((center, radius)) = self.brush_ring {
             uniform.brush = [center.x, center.z, radius, 1.0];
         }
-        let (strength, dir) = self.wind;
-        uniform.time_wind = [self.time, strength, dir.x, dir.y];
+        let dir = self.wind_dir;
+        uniform.time_wind = [self.time, self.weather.wind, dir.x, dir.y];
+        uniform.editor_view[0] = if self.show_zones { 1.0 } else { 0.0 };
         self.globals.update(&gpu.queue, &uniform);
         self.terrain.prepare(&gpu.queue, camera.position);
         self.debug.upload(&gpu.queue, camera.position);

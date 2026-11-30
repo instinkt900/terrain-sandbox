@@ -15,19 +15,22 @@ use crate::terrain::heightmap::Heightmap;
 use crate::terrain::layers::ChunkLayers;
 use crate::terrain::textures::{GROUND_TYPES, ROCK};
 use crate::world::TileCoord;
-use crate::world::consts::TILE_SIZE;
+use crate::world::consts::{CHUNK_SIZE, TILE_SIZE};
 use crate::world::tiles::TileMap;
 use place::ObjectTool;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use sculpt::{Brush, SculptTool, VertexRect};
-use undo::{Changed, Edit, EditGroup, HeightEdit, ObjectEdit, PaintEdit, TileChanges, UndoStack};
+use undo::{
+    Changed, Edit, EditGroup, HeightEdit, ObjectEdit, PaintEdit, TileChanges, UndoStack, ZoneEdit,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Sculpt,
     Paint,
     Objects,
+    Zones,
 }
 
 /// What the current stroke has changed so far in one tile.
@@ -41,6 +44,8 @@ struct TileStroke {
     layers_before: HashMap<usize, ChunkLayers>,
     /// The tile's objects before the stroke first changed them (object tools only).
     objects_before: Option<Vec<ObjectInstance>>,
+    /// The tile's chunk zones before the stroke (zone brush only).
+    zones_before: Option<Vec<u8>>,
 }
 
 /// The current stroke, so it can become one undo step.
@@ -63,6 +68,8 @@ pub struct Editor {
     pub object_model: String,
     /// Scatter density: objects per 100 m² per second.
     pub scatter_density: f32,
+    /// Zone id the zone brush paints.
+    pub zone_id: u8,
     rng: StdRng,
     /// The mouse button was down last frame (to place one object per click).
     was_down: bool,
@@ -82,6 +89,7 @@ impl Default for Editor {
             object_tool: ObjectTool::Place,
             object_model: "tree_pine".into(),
             scatter_density: 2.0,
+            zone_id: 1,
             rng: StdRng::seed_from_u64(1),
             was_down: false,
             hit: None,
@@ -112,6 +120,9 @@ impl Editor {
         };
         if self.mode == Mode::Objects {
             return self.update_objects(tiles, hit, pressed_now, dt);
+        }
+        if self.mode == Mode::Zones {
+            return self.update_zones(tiles, hit);
         }
         let stroke = self.stroke.get_or_insert_with(Stroke::default);
         let flatten_height = *stroke.flatten_height.get_or_insert(hit.y);
@@ -148,7 +159,7 @@ impl Editor {
                         ..Default::default()
                     }
                 }
-                Mode::Objects => unreachable!("handled above"),
+                Mode::Objects | Mode::Zones => unreachable!("handled above"),
                 Mode::Paint => {
                     let center = Vec2::new(local.x, local.z);
                     let before = &mut tile_stroke.layers_before;
@@ -236,6 +247,46 @@ impl Editor {
             .collect()
     }
 
+    /// One frame of the zone brush: every chunk whose centre is inside the brush gets the zone.
+    fn update_zones(&mut self, tiles: &mut TileMap, hit: Vec3) -> TileChanges {
+        let stroke = self.stroke.get_or_insert_with(Stroke::default);
+        let mut changes = Vec::new();
+        for coord in tiles_under(hit, self.brush.radius) {
+            let Some(loaded) = tiles.tiles.get_mut(&coord) else {
+                continue;
+            };
+            let (ox, oz) = coord.origin();
+            let before = loaded.tile.zones.clone();
+            for (index, zone) in loaded.tile.zones.iter_mut().enumerate() {
+                let (cx, cz) = crate::terrain::tile::TerrainTile::chunk_coords(index);
+                let centre = Vec2::new(
+                    ox + (cx as f32 + 0.5) * CHUNK_SIZE,
+                    oz + (cz as f32 + 0.5) * CHUNK_SIZE,
+                );
+                if centre.distance(Vec2::new(hit.x, hit.z)) <= self.brush.radius {
+                    *zone = self.zone_id;
+                }
+            }
+            if loaded.tile.zones != before {
+                stroke
+                    .tiles
+                    .entry(coord)
+                    .or_default()
+                    .zones_before
+                    .get_or_insert(before);
+                loaded.unsaved = true;
+                changes.push((
+                    coord,
+                    Changed {
+                        zones: true,
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        changes
+    }
+
     /// The mouse button was released: turn the stroke into one undo step.
     fn finish_stroke(&mut self, tiles: &TileMap) {
         let Some(stroke) = self.stroke.take() else {
@@ -270,6 +321,13 @@ impl Editor {
                     after: tile.objects.clone(),
                 }));
             }
+            if let Some(before) = tile_stroke.zones_before {
+                edits.push(Box::new(ZoneEdit {
+                    coord,
+                    before,
+                    after: tile.zones.clone(),
+                }));
+            }
         }
         match edits.len() {
             0 => {}
@@ -291,11 +349,19 @@ impl Editor {
 
     /// The editor panel. Returns what an undo or redo button changed.
     /// `models`: the names in the model library, for the object tools.
-    pub fn ui(&mut self, ui: &mut egui::Ui, tiles: &mut TileMap, models: &[String]) -> TileChanges {
+    /// `zones`: (id, name) of each zone, for the zone brush.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        tiles: &mut TileMap,
+        models: &[String],
+        zones: &[(u8, String)],
+    ) -> TileChanges {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.mode, Mode::Sculpt, "Sculpt");
             ui.selectable_value(&mut self.mode, Mode::Paint, "Paint");
             ui.selectable_value(&mut self.mode, Mode::Objects, "Objects");
+            ui.selectable_value(&mut self.mode, Mode::Zones, "Zones");
         });
         ui.separator();
         match self.mode {
@@ -310,6 +376,13 @@ impl Editor {
                 ui.horizontal_wrapped(|ui| {
                     for (id, ground) in GROUND_TYPES.iter().enumerate() {
                         ui.selectable_value(&mut self.paint_id, id as u8, ground.name);
+                    }
+                });
+            }
+            Mode::Zones => {
+                ui.horizontal_wrapped(|ui| {
+                    for (id, name) in zones {
+                        ui.selectable_value(&mut self.zone_id, *id, name);
                     }
                 });
             }
@@ -519,6 +592,30 @@ mod tests {
         let changed = editor.undo(&mut tiles);
         assert!(changed[0].1.objects);
         assert!(tiles.get(A).unwrap().objects.is_empty());
+    }
+
+    #[test]
+    fn zone_brush_paints_chunks_and_undoes() {
+        let mut tiles = map_with(&[A]);
+        let mut editor = Editor {
+            mode: Mode::Zones,
+            zone_id: 2,
+            ..Default::default()
+        };
+        editor.brush.radius = 12.0;
+        // The corner where chunks (1, 1), (2, 1), (1, 2) and (2, 2) meet: their centres are 11.3 m away.
+        let hit = Some(Vec3::new(32.0, 0.0, 32.0));
+        editor.update(&mut tiles, hit, true, 0.1);
+        editor.update(&mut tiles, hit, false, 0.0);
+        let zones = &tiles.get(A).unwrap().zones;
+        assert_eq!(
+            zones.iter().filter(|&&z| z == 2).count(),
+            4,
+            "four chunk centres within 12 m"
+        );
+        assert_eq!(editor.history.can_undo(), Some("zones"));
+        editor.undo(&mut tiles);
+        assert!(tiles.get(A).unwrap().zones.iter().all(|&z| z == 0));
     }
 
     #[test]

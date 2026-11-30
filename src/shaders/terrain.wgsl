@@ -13,6 +13,8 @@ struct Tile {
     offset: vec4<f32>,
     // xz = tile corner in world space.
     origin: vec4<f32>,
+    // Zone id of each chunk, one byte each, four per u32.
+    zones: array<vec4<u32>, 16>,
 };
 @group(1) @binding(5) var<uniform> tile: Tile;
 
@@ -81,7 +83,23 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     let lit = apply_fog(shade(albedo, n, in.relative), in.relative);
     let world_xz = tile.origin.xz + in.local_pos.xz;
-    return vec4<f32>(mix(lit, vec3<f32>(1.0, 0.85, 0.2), brush_ring(world_xz)), 1.0);
+    var color = mix(lit, vec3<f32>(1.0, 0.85, 0.2), brush_ring(world_xz));
+    if globals.editor_view.x > 0.5 {
+        color = mix(color, zone_color(zone_of(in.chunk)), 0.45);
+    }
+    return vec4<f32>(color, 1.0);
+}
+
+fn zone_of(chunk: u32) -> u32 {
+    let word = tile.zones[chunk / 16u][(chunk / 4u) % 4u];
+    return (word >> ((chunk % 4u) * 8u)) & 0xffu;
+}
+
+// A different, bright colour for each zone id.
+fn zone_color(zone: u32) -> vec3<f32> {
+    let hue = fract(f32(zone) * 0.618034);
+    let k = fract(vec3<f32>(hue) + vec3<f32>(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0;
+    return clamp(abs(k - 3.0) - 1.0, vec3<f32>(0.0), vec3<f32>(1.0)) * 0.8;
 }
 
 // 1 on the brush ring's line, 0 elsewhere. The line is about 2 pixels wide at any distance.

@@ -17,11 +17,13 @@ pub struct Changed {
     pub layers: Vec<(usize, usize)>,
     /// The tile's object list changed.
     pub objects: bool,
+    /// The tile's chunk zone ids changed.
+    pub zones: bool,
 }
 
 impl Changed {
     pub fn is_empty(&self) -> bool {
-        self.heights.is_none() && self.layers.is_empty() && !self.objects
+        self.heights.is_none() && self.layers.is_empty() && !self.objects && !self.zones
     }
 }
 
@@ -178,6 +180,37 @@ impl Edit for ObjectEdit {
     }
     fn name(&self) -> &'static str {
         "objects"
+    }
+}
+
+/// A zone-painting stroke on one tile: the chunk zone ids, before and after.
+pub struct ZoneEdit {
+    pub coord: TileCoord,
+    pub before: Vec<u8>,
+    pub after: Vec<u8>,
+}
+
+impl ZoneEdit {
+    fn write(&self, tiles: &mut TileMap, zones: &[u8]) -> TileChanges {
+        with_tile(tiles, self.coord, |tile| {
+            tile.zones = zones.to_vec();
+            Changed {
+                zones: true,
+                ..Default::default()
+            }
+        })
+    }
+}
+
+impl Edit for ZoneEdit {
+    fn undo(&self, tiles: &mut TileMap) -> TileChanges {
+        self.write(tiles, &self.before)
+    }
+    fn redo(&self, tiles: &mut TileMap) -> TileChanges {
+        self.write(tiles, &self.after)
+    }
+    fn name(&self) -> &'static str {
+        "zones"
     }
 }
 

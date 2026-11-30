@@ -31,6 +31,17 @@ struct TileUniform {
     offset: [f32; 4],
     /// xz = tile corner in world space.
     origin: [f32; 4],
+    /// Zone id of each chunk, four per u32 (one byte each), for the zone overlay.
+    zones: [[u32; 4]; 16],
+}
+
+/// Pack 256 zone ids, one byte each, into the uniform's 16 × vec4<u32>.
+fn pack_zones(zones: &[u8]) -> [[u32; 4]; 16] {
+    let mut out = [[0u32; 4]; 16];
+    for (i, &zone) in zones.iter().enumerate().take(256) {
+        out[i / 16][(i / 4) % 4] |= (zone as u32) << ((i % 4) * 8);
+    }
+    out
 }
 
 /// What `TerrainPass::draw` did.
@@ -59,6 +70,7 @@ struct TileGpu {
     weight_atlas: wgpu::Texture,
     chunk_layer_buffer: wgpu::Buffer,
     tile_buffer: wgpu::Buffer,
+    zones: [[u32; 4]; 16],
 }
 
 pub struct TerrainPass {
@@ -277,9 +289,17 @@ impl TerrainPass {
             weight_atlas,
             chunk_layer_buffer,
             tile_buffer,
+            zones: pack_zones(&tile.zones),
         };
         gpu_tile.upload_all_layers(&gpu.queue, tile);
         self.tiles.insert(coord, gpu_tile);
+    }
+
+    /// The tile's zone ids changed (zone painting): the next `prepare` uploads them.
+    pub fn set_zones(&mut self, coord: TileCoord, zones: &[u8]) {
+        if let Some(tile) = self.tiles.get_mut(&coord) {
+            tile.zones = pack_zones(zones);
+        }
     }
 
     pub fn remove_tile(&mut self, coord: TileCoord) {
@@ -327,6 +347,7 @@ impl TerrainPass {
             let uniform = TileUniform {
                 offset: (tile.origin - camera_pos).extend(0.0).to_array(),
                 origin: tile.origin.extend(0.0).to_array(),
+                zones: tile.zones,
             };
             queue.write_buffer(&tile.tile_buffer, 0, bytemuck::bytes_of(&uniform));
         }
@@ -551,5 +572,22 @@ impl TileGpu {
                 depth_or_array_layers: 1,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zones_pack_four_per_word() {
+        let mut zones = vec![0u8; 256];
+        zones[0] = 1;
+        zones[5] = 2;
+        zones[255] = 7;
+        let packed = pack_zones(&zones);
+        assert_eq!(packed[0][0], 1);
+        assert_eq!(packed[0][1], 2 << 8); // chunk 5: word 1, byte 1
+        assert_eq!(packed[15][3], 7 << 24);
     }
 }

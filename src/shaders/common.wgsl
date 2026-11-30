@@ -25,6 +25,8 @@ struct Globals {
     shadow_view_proj: mat4x4<f32>,
     // x = one shadow-map texel in UV, y = normal offset (metres), w = 1 if shadows are on.
     shadow_params: vec4<f32>,
+    // x = 1: tint the terrain by zone (editor).
+    editor_view: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> globals: Globals;
 // Not available in the shadow pass itself (it writes the map): only fragment shaders use them.

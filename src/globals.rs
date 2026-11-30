@@ -35,6 +35,8 @@ pub struct GlobalsUniform {
     pub shadow_view_proj: [[f32; 4]; 4],
     /// x = one texel in shadow-map UV, y = normal offset in metres, z unused, w = 1 if shadows are on.
     pub shadow_params: [f32; 4],
+    /// x = 1 to tint the terrain by zone (the editor's Zones mode).
+    pub editor_view: [f32; 4],
 }
 
 impl GlobalsUniform {
@@ -57,6 +59,7 @@ impl GlobalsUniform {
             exposure: [light.exposure, 0.0, 0.0, 0.0],
             shadow_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             shadow_params: [0.0; 4],
+            editor_view: [0.0; 4],
         }
     }
 }
