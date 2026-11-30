@@ -1,5 +1,6 @@
 pub mod app;
 pub mod camera;
+pub mod cover;
 pub mod debug_draw;
 pub mod editor;
 pub mod globals;

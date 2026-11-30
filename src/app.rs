@@ -266,6 +266,10 @@ impl State {
             self.controller.update(&mut self.camera, dt);
         }
         self.stream_tiles();
+        // A few chunks of ground cover per frame: making one takes about a millisecond.
+        self.renderer
+            .update_cover(&self.tiles, self.camera.position, 4);
+        self.renderer.time += dt;
 
         // Where is the mouse pointing on the terrain? Not while looking around or over a panel.
         let screen = Vec2::new(self.config.width as f32, self.config.height as f32);
@@ -369,6 +373,12 @@ impl State {
                             "chunks: {} / {}, LODs {:?}",
                             t.chunks_drawn, t.chunks_total, t.chunks_per_lod
                         ));
+                        let c = &render_stats.cover;
+                        ui.label(format!(
+                            "ground cover: {} plants in {} chunks",
+                            c.drawn, c.chunks
+                        ));
+                        ui.add(egui::Slider::new(&mut renderer.wind.0, 0.0..=1.0).text("wind"));
                         let o = &render_stats.objects;
                         ui.label(format!(
                             "objects: {} / {} in {} draws",

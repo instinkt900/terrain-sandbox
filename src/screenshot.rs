@@ -55,6 +55,8 @@ pub fn save(
     for coord in wanted_tiles(camera.position, 2) {
         renderer.add_tile(&gpu, &tiles, coord);
     }
+    // All the ground cover in reach at once (the app spreads this over frames).
+    renderer.update_cover(&tiles, camera.position, usize::MAX);
     let pixels = render_to_pixels(&gpu, &mut renderer, camera, width, height);
     image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)
         .with_context(|| format!("writing {}", path.display()))?;

@@ -222,7 +222,10 @@ mod tests {
         let world = World::open_or_create(&dir).unwrap();
         let coord = TileCoord { x: 0, z: 0 };
         let mut tile = world.load_tile(coord).unwrap();
-        assert!(!tile.objects.is_empty(), "a new tile gets scattered objects");
+        assert!(
+            !tile.objects.is_empty(),
+            "a new tile gets scattered objects"
+        );
 
         // Erase everything and save: loading must not scatter new ones.
         tile.objects.clear();
