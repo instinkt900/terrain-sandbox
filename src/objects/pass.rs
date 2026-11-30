@@ -12,6 +12,7 @@ use super::mesh::MeshVertex;
 use crate::gpu::{DEPTH_FORMAT, Gpu};
 use crate::math::{Aabb, Frustum};
 use crate::shader;
+use crate::shadow::SHADOW_FORMAT;
 use crate::world::TileCoord;
 
 const SHADER: &str = "objects.wgsl";
@@ -61,6 +62,9 @@ pub struct ObjectStats {
 pub struct ObjectPass {
     pipeline: wgpu::RenderPipeline,
     pipeline_layout: wgpu::PipelineLayout,
+    /// Depth only, from the sun: draws into the shadow map.
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadow_layout: wgpu::PipelineLayout,
     target_format: wgpu::TextureFormat,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -79,6 +83,7 @@ impl ObjectPass {
         gpu: &Gpu,
         target_format: wgpu::TextureFormat,
         globals_layout: &wgpu::BindGroupLayout,
+        shadow_globals_layout: &wgpu::BindGroupLayout,
         library: &ModelLibrary,
     ) -> anyhow::Result<Self> {
         let device = &gpu.device;
@@ -124,6 +129,12 @@ impl ObjectPass {
         });
         let source = shader::load_wgsl(SHADER).map_err(anyhow::Error::msg)?;
         let pipeline = Self::build_pipeline(device, &pipeline_layout, target_format, &source);
+        let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("objects shadow layout"),
+            bind_group_layouts: &[Some(shadow_globals_layout)],
+            ..Default::default()
+        });
+        let shadow_pipeline = Self::build_shadow_pipeline(device, &shadow_layout, &source);
         let instance_capacity = 1024;
         let names = library
             .names
@@ -134,6 +145,8 @@ impl ObjectPass {
         Ok(Self {
             pipeline,
             pipeline_layout,
+            shadow_pipeline,
+            shadow_layout,
             target_format,
             vertex_buffer,
             index_buffer,
@@ -187,7 +200,15 @@ impl ObjectPass {
     }
 
     /// Cull, fade and sort this frame's objects by model, and upload them as instances.
-    pub fn prepare(&mut self, gpu: &Gpu, camera_pos: Vec3, frustum: &Frustum) -> ObjectStats {
+    /// Objects within `shadow_radius` are kept even when off screen: they can cast a shadow
+    /// into view.
+    pub fn prepare(
+        &mut self,
+        gpu: &Gpu,
+        camera_pos: Vec3,
+        frustum: &Frustum,
+        shadow_radius: f32,
+    ) -> ObjectStats {
         let mut per_mesh: Vec<Vec<InstanceRaw>> = vec![Vec::new(); self.meshes.len()];
         let mut stats = ObjectStats::default();
         for placed in self.tiles.values().flatten() {
@@ -201,7 +222,7 @@ impl ObjectPass {
                 continue;
             }
             let bounds = Aabb::new(center - Vec3::splat(radius), center + Vec3::splat(radius));
-            if !frustum.intersects(&bounds) {
+            if !frustum.intersects(&bounds) && distance > shadow_radius * std::f32::consts::SQRT_2 {
                 continue;
             }
             let fade = 1.0 - smoothstep(FADE_START, FADE_END, distance);
@@ -285,6 +306,58 @@ impl ObjectPass {
         })
     }
 
+    fn build_shadow_pipeline(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        source: &str,
+    ) -> wgpu::RenderPipeline {
+        let shader = shader::create_module(device, SHADER, source);
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("objects shadow pipeline"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow"),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &MeshVertex::ATTRIBUTES,
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<InstanceRaw>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &InstanceRaw::ATTRIBUTES,
+                    }),
+                ],
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            // Both sides cast shadows: the terrain is a sheet, not a closed shape.
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: SHADOW_FORMAT,
+                depth_write_enabled: Some(true),
+                // An ordinary projection: nearer the sun is a smaller depth.
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                // Push the stored depth a little away from the sun, more on steep slopes:
+                // together with the normal offset, this stops surfaces shadowing themselves.
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
     pub fn reload_shader(&mut self, device: &wgpu::Device, name: &str) -> Result<(), String> {
         if !shader::affects(name, SHADER) {
             return Ok(());
@@ -292,15 +365,26 @@ impl ObjectPass {
         let source = shader::load_wgsl(SHADER)?;
         self.pipeline =
             Self::build_pipeline(device, &self.pipeline_layout, self.target_format, &source);
+        self.shadow_pipeline = Self::build_shadow_pipeline(device, &self.shadow_layout, &source);
         Ok(())
+    }
+
+    /// Draw this frame's objects into the shadow map. Bind group 0 must be the globals
+    /// *without* the shadow map, and `prepare` must have run.
+    pub fn draw_shadow(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.draw_with(pass, &self.shadow_pipeline);
     }
 
     /// Expects bind group 0 (globals) to be set already, and `prepare` to have run.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.draw_with(pass, &self.pipeline);
+    }
+
+    fn draw_with(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline) {
         if self.batches.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);

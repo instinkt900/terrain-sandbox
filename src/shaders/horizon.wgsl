@@ -63,5 +63,5 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let grass = vec3<f32>(0.16, 0.28, 0.08);
     let rock = vec3<f32>(0.33, 0.31, 0.28);
     let albedo = mix(grass, rock, smoothstep(0.15, 0.35, slope));
-    return vec4<f32>(apply_fog(shade(albedo, n), in.relative), 1.0);
+    return vec4<f32>(apply_fog(shade(albedo, n, in.relative), in.relative), 1.0);
 }

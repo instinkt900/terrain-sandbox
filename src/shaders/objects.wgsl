@@ -54,6 +54,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if in.fade < dither(in.clip_position.xy) {
         discard;
     }
-    let lit = shade(in.color, normalize(in.normal));
+    let lit = shade(in.color, normalize(in.normal), in.relative);
     return vec4<f32>(apply_fog(lit, in.relative), 1.0);
+}
+
+// Shadow pass: the same placement as vs_main, seen from the sun. Depth only.
+@vertex
+fn vs_shadow(in: VertexIn) -> @builtin(position) vec4<f32> {
+    let relative = rotate_y(in.position * in.scale_fade.x, in.offset_yaw.w) + in.offset_yaw.xyz;
+    return globals.shadow_view_proj * vec4<f32>(relative, 1.0);
 }
