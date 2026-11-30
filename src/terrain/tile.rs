@@ -19,6 +19,8 @@ pub struct TerrainTile {
     pub layers: Vec<ChunkLayers>,
     /// Placed objects, in tile space.
     pub objects: Vec<ObjectInstance>,
+    /// Zone id of each chunk, row by row (see `src/zones.rs`).
+    pub zones: Vec<u8>,
 }
 
 impl TerrainTile {
@@ -33,6 +35,7 @@ impl TerrainTile {
             heights,
             layers: vec![ChunkLayers::single(GRASS); CHUNKS_PER_TILE * CHUNKS_PER_TILE],
             objects: Vec::new(),
+            zones: vec![0; CHUNKS_PER_TILE * CHUNKS_PER_TILE],
         };
         tile.auto_paint(seed, (ox, oz));
         tile
@@ -44,6 +47,7 @@ impl TerrainTile {
             heights: Heightmap::flat(TILE_VERTS, VERTEX_SPACING),
             layers: vec![ChunkLayers::single(GRASS); CHUNKS_PER_TILE * CHUNKS_PER_TILE],
             objects: Vec::new(),
+            zones: vec![0; CHUNKS_PER_TILE * CHUNKS_PER_TILE],
         }
     }
 

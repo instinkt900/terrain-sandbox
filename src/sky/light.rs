@@ -154,6 +154,47 @@ impl LightProfile {
     }
 }
 
+impl LightProfile {
+    /// A foggy, cool, grey-green profile: the built-in one, changed.
+    pub fn mist() -> Self {
+        let mut p = Self::built_in();
+        p.name = "mist".into();
+        for k in &mut p.keys {
+            k.sun_color = k.sun_color.map(|c| c * 0.55);
+            k.fog_color = [
+                k.fog_color[0] * 0.8,
+                k.fog_color[1] * 0.9,
+                k.fog_color[2] * 0.85,
+            ];
+            k.sky_top = k.sky_horizon.map(|c| c * 0.8); // overcast: the whole sky is grey
+            k.sky_horizon = k.fog_color;
+            k.exposure *= 1.3;
+        }
+        p
+    }
+
+    /// A cold, blue, bright profile for snowy mountains.
+    pub fn frost() -> Self {
+        let mut p = Self::built_in();
+        p.name = "frost".into();
+        for k in &mut p.keys {
+            k.sun_color = [
+                k.sun_color[0] * 0.85,
+                k.sun_color[1] * 0.95,
+                k.sun_color[2] * 1.1,
+            ];
+            k.ambient_sky = [
+                k.ambient_sky[0] * 0.9,
+                k.ambient_sky[1],
+                k.ambient_sky[2] * 1.2,
+            ];
+            k.fog_color = [0.75, 0.80, 0.90].map(|c| c * k.fog_color[2] / 0.82);
+            k.sky_horizon = k.fog_color;
+        }
+        p
+    }
+}
+
 /// Direction towards the sun at an hour: it rises in the east (+x) at 6:00, is highest at 12:00
 /// (towards the south, +z), and sets in the west at 18:00. At night it is below the horizon.
 pub fn sun_direction(hour: f32) -> Vec3 {
