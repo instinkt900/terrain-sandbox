@@ -11,6 +11,7 @@ use crate::renderer::Renderer;
 use crate::world::World;
 use crate::world::streaming::wanted_tiles;
 use crate::world::tiles::TileMap;
+use crate::zones::ZoneSet;
 
 /// sRGB, like the window surface, so the PNG looks the same as the screen.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -59,6 +60,9 @@ pub fn save(
     // All the ground cover in reach at once (the app spreads this over frames).
     renderer.update_cover(&tiles, camera.position, usize::MAX);
     renderer.hour = hour;
+    let (light, weather) = ZoneSet::load_default().blend_at(&tiles, camera.position, hour);
+    renderer.light = light;
+    renderer.weather = weather;
     let pixels = render_to_pixels(&gpu, &mut renderer, camera, width, height);
     image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)
         .with_context(|| format!("writing {}", path.display()))?;

@@ -26,6 +26,7 @@ use crate::ui::{FrameStats, Overlay};
 use crate::world::streaming::Streamer;
 use crate::world::tiles::TileMap;
 use crate::world::{TileCoord, World};
+use crate::zones::ZoneSet;
 
 /// Top-level app. The window only exists after `resumed`, so state is optional.
 pub struct App {
@@ -75,6 +76,7 @@ struct State {
     walker: Option<Character>,
     /// Game hours per real second when the clock runs; 0 = stopped.
     day_speed: f32,
+    zones: ZoneSet,
     last_frame: Instant,
 }
 
@@ -136,6 +138,7 @@ impl State {
             library,
             walker: None,
             day_speed: 0.0,
+            zones: ZoneSet::load_default(),
             last_frame: Instant::now(),
         })
     }
@@ -274,6 +277,13 @@ impl State {
             .update_cover(&self.tiles, self.camera.position, 4);
         self.renderer.time += dt;
         self.renderer.hour = (self.renderer.hour + self.day_speed * dt).rem_euclid(24.0);
+        // Light and weather from the zones around the camera.
+        let (light, weather) =
+            self.zones
+                .blend_at(&self.tiles, self.camera.position, self.renderer.hour);
+        self.renderer.light = light;
+        self.renderer.weather = weather;
+        self.renderer.show_zones = self.editor.mode == crate::editor::Mode::Zones;
 
         // Where is the mouse pointing on the terrain? Not while looking around or over a panel.
         let screen = Vec2::new(self.config.width as f32, self.config.height as f32);
@@ -350,6 +360,7 @@ impl State {
             load_radius,
             library,
             day_speed,
+            zones,
             ..
         } = self;
         // An undo or redo click in the panel; sent to the GPU after the UI has run.
@@ -383,7 +394,19 @@ impl State {
                             "ground cover: {} plants in {} chunks",
                             c.drawn, c.chunks
                         ));
-                        ui.add(egui::Slider::new(&mut renderer.wind.0, 0.0..=1.0).text("wind"));
+                        let w = renderer.weather;
+                        let here = zones.weights_at(tiles, camera.position);
+                        let zone_names: Vec<String> = here
+                            .iter()
+                            .map(|&(i, weight)| {
+                                format!("{} {:.0}%", zones.defs[i].name, weight * 100.0)
+                            })
+                            .collect();
+                        ui.label(format!("zone: {}", zone_names.join(", ")));
+                        ui.label(format!(
+                            "weather: rain {:.2}, snow {:.2}, wind {:.2}, fog ×{:.1}",
+                            w.rain, w.snow, w.wind, w.fog_scale
+                        ));
                         ui.add(
                             egui::Slider::new(&mut renderer.hour, 0.0..=24.0).text("time of day"),
                         );
@@ -437,7 +460,11 @@ impl State {
                     });
                 egui::Window::new("Editor")
                     .default_pos([10.0, 220.0])
-                    .show(ctx, |ui| ui_changed = editor.ui(ui, tiles, &library.names));
+                    .show(ctx, |ui| {
+                        let zone_list: Vec<(u8, String)> =
+                            zones.defs.iter().map(|d| (d.id, d.name.clone())).collect();
+                        ui_changed = editor.ui(ui, tiles, &library.names, &zone_list);
+                    });
             },
         );
 
