@@ -1,5 +1,6 @@
 pub mod app;
 pub mod camera;
+pub mod editor;
 pub mod globals;
 pub mod gpu;
 pub mod math;

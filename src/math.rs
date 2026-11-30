@@ -19,6 +19,19 @@ impl Aabb {
     }
 }
 
+/// A half-line: all points `origin + dir * t` with `t >= 0`. `dir` is unit length.
+#[derive(Clone, Copy, Debug)]
+pub struct Ray {
+    pub origin: Vec3,
+    pub dir: Vec3,
+}
+
+impl Ray {
+    pub fn at(&self, t: f32) -> Vec3 {
+        self.origin + self.dir * t
+    }
+}
+
 /// The planes of a view frustum. A point p is inside a plane when dot(plane.xyz, p) + plane.w >= 0.
 /// There are five, not six: with an infinite far plane (chapter 3), there is no far plane to test.
 #[derive(Clone, Copy, Debug)]

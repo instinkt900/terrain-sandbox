@@ -56,6 +56,11 @@ impl Overlay {
         self.winit_state.on_window_event(window, event).consumed
     }
 
+    /// True when the mouse is over a panel: then the mouse belongs to the UI, not the world.
+    pub fn wants_pointer(&self) -> bool {
+        self.ctx.is_pointer_over_egui() || self.ctx.egui_is_using_pointer()
+    }
+
     /// Run the UI code and record the commands to draw it on top of `target`.
     pub fn draw(
         &mut self,

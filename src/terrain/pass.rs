@@ -302,6 +302,15 @@ impl TerrainPass {
         Ok(())
     }
 
+    /// Rebuild one chunk's vertices and bounds from the tile, after the heights changed.
+    pub fn update_chunk(&mut self, queue: &wgpu::Queue, tile: &TerrainTile, cx: usize, cz: usize) {
+        let (x0, z0) = TerrainTile::chunk_origin(cx, cz);
+        let vertices = mesh::chunk_vertices(&tile.heights, x0, z0);
+        let chunk = &mut self.chunks[TerrainTile::chunk_index(cx, cz)];
+        queue.write_buffer(&chunk.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+        chunk.bounds = tile.chunk_bounds(cx, cz);
+    }
+
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
     }
