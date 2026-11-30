@@ -5,13 +5,13 @@ A marker comment in a chapter is followed by a fenced block. The script replaces
 contents with code from a git tag. Run it again after the code changes to refresh the chapter.
 
 Markers:
-  <!-- code: ch03 src/camera.rs -->                          whole file
-  <!-- code: ch03 src/camera.rs lines=10-40 -->              line range (1-based, inclusive)
-  <!-- code: ch03 src/camera.rs item="impl Camera {" -->     from the line containing the text to the
+  %% code: ch03 src/camera.rs %%                          whole file
+  %% code: ch03 src/camera.rs lines=10-40 %%              line range (1-based, inclusive)
+  %% code: ch03 src/camera.rs item="impl Camera {" %%     from the line containing the text to the
                                                              closing brace at the same indent
-  <!-- code: ch03 src/camera.rs from="fn update" to="    }" -->  from the line containing `from` to
+  %% code: ch03 src/camera.rs from="fn update" to="    }" %%  from the line containing `from` to
                                                              the first later line equal to `to`
-  <!-- diff: ch02 ch03 src/app.rs -->                        unified diff between two tags
+  %% diff: ch02 ch03 src/app.rs %%                        unified diff between two tags
 
 Add `skip=N` to `item`/`from` to use the N+1th match.
 
@@ -22,7 +22,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 LANG = {".rs": "rust", ".wgsl": "wgsl", ".toml": "toml", ".ron": "ron"}
-MARKER = re.compile(r"^<!-- (code|diff): (.*) -->\s*$")
+MARKER = re.compile(r"^%% (code|diff): (.*) %%\s*$")
 
 
 def show(tag, path):
