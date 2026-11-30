@@ -9,6 +9,8 @@ use crate::editor::undo::Changed;
 use crate::globals::{Globals, GlobalsUniform};
 use crate::gpu::Gpu;
 use crate::math::Frustum;
+use crate::objects::library::{ModelLibrary, models_dir};
+use crate::objects::pass::{ObjectPass, ObjectStats};
 use crate::terrain::heightmap::Heightmap;
 use crate::terrain::horizon::HorizonPass;
 use crate::terrain::pass::{DrawStats, TerrainPass};
@@ -45,6 +47,7 @@ pub const SKY_COLOR: wgpu::Color = wgpu::Color {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RenderStats {
     pub terrain: DrawStats,
+    pub objects: ObjectStats,
     pub tiles: usize,
     pub horizon_triangles: usize,
 }
@@ -53,6 +56,7 @@ pub struct Renderer {
     pub globals: Globals,
     terrain: TerrainPass,
     horizon: HorizonPass,
+    objects: ObjectPass,
     /// Boxes to draw this frame: push to `debug.boxes` before `render`.
     pub debug: DebugDraw,
     depth_view: wgpu::TextureView,
@@ -75,10 +79,16 @@ impl Renderer {
         let terrain = TerrainPass::new(gpu, format, &globals.layout)?;
         let horizon = HorizonPass::new(gpu, format, &globals.layout, horizon_heights)?;
         let debug = DebugDraw::new(&gpu.device, format, &globals.layout)?;
+        let library = ModelLibrary::load_dir(&models_dir()).unwrap_or_else(|e| {
+            log::warn!("no models: {e:#}");
+            ModelLibrary::default()
+        });
+        let objects = ObjectPass::new(gpu, format, &globals.layout, &library)?;
         Ok(Self {
             globals,
             terrain,
             horizon,
+            objects,
             debug,
             depth_view: gpu.create_depth_view(width, height),
             size: (width, height),
@@ -97,6 +107,9 @@ impl Renderer {
     pub fn add_tile(&mut self, gpu: &Gpu, tiles: &TileMap, coord: TileCoord) {
         self.terrain.add_tile(gpu, coord, tiles);
         self.horizon.set_loaded(&gpu.queue, coord, true);
+        if let Some(tile) = tiles.get(coord) {
+            self.objects.set_tile(coord, &tile.objects);
+        }
         let last = TILE_CELLS;
         let edges = [
             (
@@ -148,6 +161,7 @@ impl Renderer {
     /// `edited` is the tile's heights if it was edited, so the horizon can show the change.
     pub fn remove_tile(&mut self, gpu: &Gpu, coord: TileCoord, edited: Option<&Heightmap>) {
         self.terrain.remove_tile(coord);
+        self.objects.remove_tile(coord);
         if let Some(heights) = edited {
             self.horizon.update_tile(&gpu.queue, coord, heights);
         }
@@ -218,7 +232,8 @@ impl Renderer {
                 .terrain
                 .reload_shader(&gpu.device, name)
                 .and_then(|()| self.horizon.reload_shader(&gpu.device, name))
-                .and_then(|()| self.debug.reload_shader(&gpu.device, name));
+                .and_then(|()| self.debug.reload_shader(&gpu.device, name))
+                .and_then(|()| self.objects.reload_shader(&gpu.device, name));
             match result {
                 Ok(()) => {
                     log::info!("reloaded {name}");
@@ -251,6 +266,7 @@ impl Renderer {
         self.globals.update(&gpu.queue, &uniform);
         self.terrain.prepare(&gpu.queue, camera.position);
         self.debug.upload(&gpu.queue, camera.position);
+        let objects = self.objects.prepare(gpu, camera.position, &frustum);
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene"),
@@ -275,11 +291,13 @@ impl Renderer {
         });
         pass.set_bind_group(0, &self.globals.bind_group, &[]);
         let terrain = self.terrain.draw(&mut pass, &frustum, camera.position);
+        self.objects.draw(&mut pass);
         self.debug.draw(&mut pass);
         // Last: where anything is in front, the depth test skips the horizon.
         self.horizon.draw(&mut pass);
         RenderStats {
             terrain,
+            objects,
             tiles: self.terrain.tile_count(),
             horizon_triangles: self.horizon.triangle_count(),
         }

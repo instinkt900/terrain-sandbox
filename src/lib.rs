@@ -5,6 +5,7 @@ pub mod editor;
 pub mod globals;
 pub mod gpu;
 pub mod math;
+pub mod objects;
 pub mod physics;
 pub mod renderer;
 pub mod screenshot;

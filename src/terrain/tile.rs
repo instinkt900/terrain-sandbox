@@ -7,6 +7,7 @@ use super::layers::{ChunkLayers, normalize_weights};
 use super::noise;
 use super::textures::{DIRT, GRASS, ROCK, SAND};
 use crate::math::Aabb;
+use crate::objects::ObjectInstance;
 use crate::world::TileCoord;
 use crate::world::consts::{
     CHUNK_CELLS, CHUNK_SIZE, CHUNKS_PER_TILE, TILE_SIZE, TILE_VERTS, VERTEX_SPACING, WEIGHT_RES,
@@ -16,6 +17,8 @@ pub struct TerrainTile {
     pub heights: Heightmap,
     /// One entry per chunk, row by row: index `cz * CHUNKS_PER_TILE + cx`.
     pub layers: Vec<ChunkLayers>,
+    /// Placed objects, in tile space.
+    pub objects: Vec<ObjectInstance>,
 }
 
 impl TerrainTile {
@@ -29,6 +32,7 @@ impl TerrainTile {
         let mut tile = Self {
             heights,
             layers: vec![ChunkLayers::single(GRASS); CHUNKS_PER_TILE * CHUNKS_PER_TILE],
+            objects: Vec::new(),
         };
         tile.auto_paint(seed, (ox, oz));
         tile
@@ -39,11 +43,26 @@ impl TerrainTile {
         Self {
             heights: Heightmap::flat(TILE_VERTS, VERTEX_SPACING),
             layers: vec![ChunkLayers::single(GRASS); CHUNKS_PER_TILE * CHUNKS_PER_TILE],
+            objects: Vec::new(),
         }
     }
 
     pub fn chunk_index(cx: usize, cz: usize) -> usize {
         cz * CHUNKS_PER_TILE + cx
+    }
+
+    /// How much of ground texture `id` shows at a point (tile space): 0 to 1.
+    /// Reads the nearest weight texel; good enough for placing things.
+    pub fn ground_weight(&self, x: f32, z: f32, id: u8) -> f32 {
+        let texel = CHUNK_SIZE / WEIGHT_RES as f32;
+        let tx = ((x / texel) as usize).min(CHUNKS_PER_TILE * WEIGHT_RES - 1);
+        let tz = ((z / texel) as usize).min(CHUNKS_PER_TILE * WEIGHT_RES - 1);
+        let layers = &self.layers[Self::chunk_index(tx / WEIGHT_RES, tz / WEIGHT_RES)];
+        let w = layers.weights[(tz % WEIGHT_RES) * WEIGHT_RES + tx % WEIGHT_RES];
+        (0..4)
+            .filter(|&slot| layers.ids[slot] == id)
+            .map(|slot| w[slot] as f32 / 255.0)
+            .sum()
     }
 
     /// The opposite of `chunk_index`.

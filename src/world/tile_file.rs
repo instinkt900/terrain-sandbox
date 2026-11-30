@@ -129,7 +129,14 @@ pub fn read_tile(input: &mut impl Read) -> Result<(TileCoord, TerrainTile), Tile
         spacing: VERTEX_SPACING,
         heights,
     };
-    Ok((coord, TerrainTile { heights, layers }))
+    Ok((
+        coord,
+        TerrainTile {
+            heights,
+            layers,
+            objects: Vec::new(),
+        },
+    ))
 }
 
 fn read_u32(input: &mut impl Read) -> io::Result<u32> {

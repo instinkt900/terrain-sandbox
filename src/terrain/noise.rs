@@ -11,6 +11,11 @@ fn hash(x: i32, z: i32, seed: u32) -> f32 {
     (h & 0x00ff_ffff) as f32 / 16_777_216.0
 }
 
+/// A repeatable random number in [0, 1) for a grid position and a seed.
+pub fn random01(x: i32, z: i32, seed: u32) -> f32 {
+    hash(x, z, seed)
+}
+
 fn smooth(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
