@@ -2,6 +2,7 @@
 
 pub mod paint;
 pub mod pick;
+pub mod place;
 pub mod sculpt;
 pub mod undo;
 
@@ -9,19 +10,24 @@ use std::collections::HashMap;
 
 use glam::{Vec2, Vec3};
 
+use crate::objects::ObjectInstance;
 use crate::terrain::heightmap::Heightmap;
 use crate::terrain::layers::ChunkLayers;
 use crate::terrain::textures::{GROUND_TYPES, ROCK};
 use crate::world::TileCoord;
 use crate::world::consts::TILE_SIZE;
 use crate::world::tiles::TileMap;
+use place::ObjectTool;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 use sculpt::{Brush, SculptTool, VertexRect};
-use undo::{Changed, Edit, EditGroup, HeightEdit, PaintEdit, TileChanges, UndoStack};
+use undo::{Changed, Edit, EditGroup, HeightEdit, ObjectEdit, PaintEdit, TileChanges, UndoStack};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Sculpt,
     Paint,
+    Objects,
 }
 
 /// What the current stroke has changed so far in one tile.
@@ -33,6 +39,8 @@ struct TileStroke {
     rect: Option<VertexRect>,
     /// Each touched chunk's layers, as they were before the stroke (paint only).
     layers_before: HashMap<usize, ChunkLayers>,
+    /// The tile's objects before the stroke first changed them (object tools only).
+    objects_before: Option<Vec<ObjectInstance>>,
 }
 
 /// The current stroke, so it can become one undo step.
@@ -50,6 +58,14 @@ pub struct Editor {
     /// Ground texture id for the paint brush.
     pub paint_id: u8,
     pub brush: Brush,
+    pub object_tool: ObjectTool,
+    /// Model to place or scatter.
+    pub object_model: String,
+    /// Scatter density: objects per 100 m² per second.
+    pub scatter_density: f32,
+    rng: StdRng,
+    /// The mouse button was down last frame (to place one object per click).
+    was_down: bool,
     /// Where the mouse ray hits the terrain this frame.
     pub hit: Option<Vec3>,
     stroke: Option<Stroke>,
@@ -63,6 +79,11 @@ impl Default for Editor {
             tool: SculptTool::Raise,
             paint_id: ROCK,
             brush: Brush::default(),
+            object_tool: ObjectTool::Place,
+            object_model: "tree_pine".into(),
+            scatter_density: 2.0,
+            rng: StdRng::seed_from_u64(1),
+            was_down: false,
             hit: None,
             stroke: None,
             history: UndoStack::default(),
@@ -80,6 +101,8 @@ impl Editor {
         dt: f32,
     ) -> TileChanges {
         self.hit = hit;
+        let pressed_now = mouse_down && !self.was_down;
+        self.was_down = mouse_down;
         if !mouse_down {
             self.finish_stroke(tiles);
             return Vec::new();
@@ -87,6 +110,9 @@ impl Editor {
         let Some(hit) = hit else {
             return Vec::new();
         };
+        if self.mode == Mode::Objects {
+            return self.update_objects(tiles, hit, pressed_now, dt);
+        }
         let stroke = self.stroke.get_or_insert_with(Stroke::default);
         let flatten_height = *stroke.flatten_height.get_or_insert(hit.y);
 
@@ -119,9 +145,10 @@ impl Editor {
                     }
                     Changed {
                         heights: rect,
-                        layers: Vec::new(),
+                        ..Default::default()
                     }
                 }
+                Mode::Objects => unreachable!("handled above"),
                 Mode::Paint => {
                     let center = Vec2::new(local.x, local.z);
                     let before = &mut tile_stroke.layers_before;
@@ -134,8 +161,8 @@ impl Editor {
                         before,
                     );
                     Changed {
-                        heights: None,
                         layers,
+                        ..Default::default()
                     }
                 }
             };
@@ -153,6 +180,60 @@ impl Editor {
             }
         }
         changes
+    }
+
+    /// One frame of the object tools.
+    fn update_objects(
+        &mut self,
+        tiles: &mut TileMap,
+        hit: Vec3,
+        pressed_now: bool,
+        dt: f32,
+    ) -> TileChanges {
+        let stroke = self.stroke.get_or_insert_with(Stroke::default);
+        // Copy each tile's objects before the tool changes them, for undo. The tools can touch
+        // any tile under the brush, so copy all of those that the stroke has not seen yet.
+        for coord in tiles_under(hit, self.brush.radius) {
+            if let Some(tile) = tiles.get(coord) {
+                let tile_stroke = stroke.tiles.entry(coord).or_default();
+                if tile_stroke.objects_before.is_none() {
+                    tile_stroke.objects_before = Some(tile.objects.clone());
+                }
+            }
+        }
+        let changed: Vec<TileCoord> = match self.object_tool {
+            ObjectTool::Place if pressed_now => {
+                place::place(tiles, &self.object_model, hit, &mut self.rng)
+                    .into_iter()
+                    .collect()
+            }
+            ObjectTool::Place => Vec::new(),
+            ObjectTool::Scatter => place::scatter(
+                tiles,
+                &self.object_model,
+                hit,
+                self.brush.radius,
+                self.scatter_density,
+                dt,
+                &mut self.rng,
+            ),
+            ObjectTool::Erase => place::erase(tiles, hit, self.brush.radius),
+        };
+        changed
+            .into_iter()
+            .map(|coord| {
+                if let Some(loaded) = tiles.tiles.get_mut(&coord) {
+                    loaded.unsaved = true;
+                }
+                (
+                    coord,
+                    Changed {
+                        objects: true,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
     }
 
     /// The mouse button was released: turn the stroke into one undo step.
@@ -180,6 +261,15 @@ impl Editor {
                     tile,
                 )));
             }
+            if let Some(before) = tile_stroke.objects_before
+                && before != tile.objects
+            {
+                edits.push(Box::new(ObjectEdit {
+                    coord,
+                    before,
+                    after: tile.objects.clone(),
+                }));
+            }
         }
         match edits.len() {
             0 => {}
@@ -200,10 +290,12 @@ impl Editor {
     }
 
     /// The editor panel. Returns what an undo or redo button changed.
-    pub fn ui(&mut self, ui: &mut egui::Ui, tiles: &mut TileMap) -> TileChanges {
+    /// `models`: the names in the model library, for the object tools.
+    pub fn ui(&mut self, ui: &mut egui::Ui, tiles: &mut TileMap, models: &[String]) -> TileChanges {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.mode, Mode::Sculpt, "Sculpt");
             ui.selectable_value(&mut self.mode, Mode::Paint, "Paint");
+            ui.selectable_value(&mut self.mode, Mode::Objects, "Objects");
         });
         ui.separator();
         match self.mode {
@@ -220,6 +312,24 @@ impl Editor {
                         ui.selectable_value(&mut self.paint_id, id as u8, ground.name);
                     }
                 });
+            }
+            Mode::Objects => {
+                ui.horizontal(|ui| {
+                    for tool in ObjectTool::ALL {
+                        ui.selectable_value(&mut self.object_tool, tool, tool.name());
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for name in models {
+                        ui.selectable_value(&mut self.object_model, name.clone(), name);
+                    }
+                });
+                if self.object_tool == ObjectTool::Scatter {
+                    ui.add(
+                        egui::Slider::new(&mut self.scatter_density, 0.2..=20.0)
+                            .text("per 100 m² per s"),
+                    );
+                }
             }
         }
         ui.add(egui::Slider::new(&mut self.brush.radius, 1.0..=60.0).text("radius m"));
@@ -386,6 +496,29 @@ mod tests {
         let changed = editor.undo(&mut tiles);
         assert_eq!(changed.len(), 2);
         assert_eq!(tiles.get(B).unwrap().heights.get(0, 40), 8.0);
+    }
+
+    #[test]
+    fn place_one_object_per_click_and_undo_it() {
+        let mut tiles = map_with(&[A]);
+        let mut editor = Editor {
+            mode: Mode::Objects,
+            ..Default::default()
+        };
+        let hit = Some(Vec3::new(30.0, 0.0, 40.0));
+        for _ in 0..5 {
+            editor.update(&mut tiles, hit, true, 0.1); // holding the button
+        }
+        editor.update(&mut tiles, hit, false, 0.0);
+        assert_eq!(
+            tiles.get(A).unwrap().objects.len(),
+            1,
+            "one click, one object"
+        );
+        assert_eq!(editor.history.can_undo(), Some("objects"));
+        let changed = editor.undo(&mut tiles);
+        assert!(changed[0].1.objects);
+        assert!(tiles.get(A).unwrap().objects.is_empty());
     }
 
     #[test]

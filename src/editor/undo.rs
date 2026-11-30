@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use super::sculpt::VertexRect;
+use crate::objects::ObjectInstance;
 use crate::terrain::heightmap::Heightmap;
 use crate::terrain::layers::ChunkLayers;
 use crate::terrain::tile::TerrainTile;
@@ -14,11 +15,13 @@ use crate::world::tiles::TileMap;
 pub struct Changed {
     pub heights: Option<VertexRect>,
     pub layers: Vec<(usize, usize)>,
+    /// The tile's object list changed.
+    pub objects: bool,
 }
 
 impl Changed {
     pub fn is_empty(&self) -> bool {
-        self.heights.is_none() && self.layers.is_empty()
+        self.heights.is_none() && self.layers.is_empty() && !self.objects
     }
 }
 
@@ -79,7 +82,7 @@ impl HeightEdit {
         }
         Changed {
             heights: Some(self.rect),
-            layers: Vec::new(),
+            ..Default::default()
         }
     }
 }
@@ -144,6 +147,37 @@ impl Edit for PaintEdit {
     }
     fn name(&self) -> &'static str {
         "paint"
+    }
+}
+
+/// An object stroke on one tile: the tile's whole object list, before and after.
+pub struct ObjectEdit {
+    pub coord: TileCoord,
+    pub before: Vec<ObjectInstance>,
+    pub after: Vec<ObjectInstance>,
+}
+
+impl ObjectEdit {
+    fn write(&self, tiles: &mut TileMap, objects: &[ObjectInstance]) -> TileChanges {
+        with_tile(tiles, self.coord, |tile| {
+            tile.objects = objects.to_vec();
+            Changed {
+                objects: true,
+                ..Default::default()
+            }
+        })
+    }
+}
+
+impl Edit for ObjectEdit {
+    fn undo(&self, tiles: &mut TileMap) -> TileChanges {
+        self.write(tiles, &self.before)
+    }
+    fn redo(&self, tiles: &mut TileMap) -> TileChanges {
+        self.write(tiles, &self.after)
+    }
+    fn name(&self) -> &'static str {
+        "objects"
     }
 }
 
@@ -268,7 +302,7 @@ mod tests {
                 HOME,
                 Changed {
                     heights: Some(rect),
-                    layers: vec![]
+                    ..Default::default()
                 }
             )]
         );

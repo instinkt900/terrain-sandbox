@@ -6,6 +6,7 @@ use anyhow::Context;
 
 use crate::camera::Camera;
 use crate::gpu::Gpu;
+use crate::objects::library::{ModelLibrary, models_dir};
 use crate::renderer::Renderer;
 use crate::world::World;
 use crate::world::streaming::wanted_tiles;
@@ -37,7 +38,15 @@ pub fn save(
     height: u32,
 ) -> anyhow::Result<()> {
     let gpu = pollster::block_on(Gpu::headless())?;
-    let mut renderer = Renderer::new(&gpu, FORMAT, width, height, world.horizon_heights()?)?;
+    let library = ModelLibrary::load_dir(&models_dir())?;
+    let mut renderer = Renderer::new(
+        &gpu,
+        FORMAT,
+        width,
+        height,
+        world.horizon_heights()?,
+        &library,
+    )?;
     // Load the tiles around the camera right away: no streaming for a single frame.
     let mut tiles = TileMap::default();
     for coord in wanted_tiles(camera.position, 2) {
@@ -66,7 +75,8 @@ mod tests {
         let coord = crate::world::TileCoord { x: 0, z: 0 };
         let mut tiles = TileMap::default();
         tiles.insert(coord, crate::terrain::tile::TerrainTile::generate(1, coord));
-        let mut renderer = Renderer::new(&gpu, FORMAT, w, h, flat_horizon()).unwrap();
+        let mut renderer =
+            Renderer::new(&gpu, FORMAT, w, h, flat_horizon(), &ModelLibrary::default()).unwrap();
         renderer.add_tile(&gpu, &tiles, coord);
         // Above the middle of the terrain, looking a little down.
         let camera = Camera {

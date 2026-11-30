@@ -9,7 +9,7 @@ use crate::editor::undo::Changed;
 use crate::globals::{Globals, GlobalsUniform};
 use crate::gpu::Gpu;
 use crate::math::Frustum;
-use crate::objects::library::{ModelLibrary, models_dir};
+use crate::objects::library::ModelLibrary;
 use crate::objects::pass::{ObjectPass, ObjectStats};
 use crate::terrain::heightmap::Heightmap;
 use crate::terrain::horizon::HorizonPass;
@@ -74,16 +74,13 @@ impl Renderer {
         width: u32,
         height: u32,
         horizon_heights: Vec<f32>,
+        library: &ModelLibrary,
     ) -> anyhow::Result<Self> {
         let globals = Globals::new(&gpu.device);
         let terrain = TerrainPass::new(gpu, format, &globals.layout)?;
         let horizon = HorizonPass::new(gpu, format, &globals.layout, horizon_heights)?;
         let debug = DebugDraw::new(&gpu.device, format, &globals.layout)?;
-        let library = ModelLibrary::load_dir(&models_dir()).unwrap_or_else(|e| {
-            log::warn!("no models: {e:#}");
-            ModelLibrary::default()
-        });
-        let objects = ObjectPass::new(gpu, format, &globals.layout, &library)?;
+        let objects = ObjectPass::new(gpu, format, &globals.layout, library)?;
         Ok(Self {
             globals,
             terrain,
@@ -210,6 +207,9 @@ impl Renderer {
                 }
             }
             if let Some(tile) = tiles.get(*coord) {
+                if changed.objects {
+                    self.objects.set_tile(*coord, &tile.objects);
+                }
                 for &(cx, cz) in &changed.layers {
                     let layers = &tile.layers[TerrainTile::chunk_index(cx, cz)];
                     self.terrain
@@ -315,7 +315,15 @@ mod tests {
         let coord = TileCoord { x: 0, z: 0 };
         let mut tiles = TileMap::default();
         tiles.insert(coord, TerrainTile::generate(1, coord));
-        let mut renderer = Renderer::new(&gpu, format, 64, 64, flat_horizon()).unwrap();
+        let mut renderer = Renderer::new(
+            &gpu,
+            format,
+            64,
+            64,
+            flat_horizon(),
+            &ModelLibrary::default(),
+        )
+        .unwrap();
         renderer.add_tile(&gpu, &tiles, coord);
         let target = gpu.create_target(64, 64, format);
         let view = target.create_view(&Default::default());

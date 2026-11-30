@@ -78,25 +78,33 @@ impl World {
             .join(format!("tile_{}_{}.bin", coord.x, coord.z))
     }
 
-    /// Load a saved tile, or make it from noise if it was never saved.
-    /// A tile with no objects gets some scattered on it (until chapter 15 saves them).
+    /// Load a saved tile, or make it from noise if it was never saved. New tiles, and tiles saved
+    /// before objects were saved (file version 1), get objects scattered on them.
     pub fn load_tile(&self, coord: TileCoord) -> anyhow::Result<TerrainTile> {
-        let mut tile = self.load_terrain(coord)?;
-        if tile.objects.is_empty() {
+        let path = self.tile_path(coord);
+        let (mut tile, has_objects) = if path.exists() {
+            let file = self.read_tile_file(coord)?;
+            (file.tile, file.version >= 2)
+        } else {
+            (TerrainTile::generate(self.info.seed, coord), false)
+        };
+        if !has_objects {
             crate::objects::scatter::scatter(&mut tile, coord, self.info.seed);
         }
         Ok(tile)
     }
 
-    fn load_terrain(&self, coord: TileCoord) -> anyhow::Result<TerrainTile> {
+    fn read_tile_file(&self, coord: TileCoord) -> anyhow::Result<tile_file::TileFile> {
         let path = self.tile_path(coord);
-        if !path.exists() {
-            return Ok(TerrainTile::generate(self.info.seed, coord));
-        }
         let mut file = std::io::BufReader::new(fs::File::open(&path)?);
-        let (stored, tile) = tile_file::read_tile(&mut file)
+        let tile = tile_file::read_tile(&mut file)
             .with_context(|| format!("reading {}", path.display()))?;
-        anyhow::ensure!(stored == coord, "{} holds tile {stored:?}", path.display());
+        anyhow::ensure!(
+            tile.coord == coord,
+            "{} holds tile {:?}",
+            path.display(),
+            tile.coord
+        );
         Ok(tile)
     }
 
@@ -205,6 +213,21 @@ mod tests {
         let size = 2 * 32 * 4 + 1;
         let (x, z) = (32 * 4 + 2, 32 * 4 + 1); // tile (0, 0) starts at grid (128, 128)
         assert_eq!(heights[z * size + x], 777.0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saved_objects_are_kept_even_when_there_are_none() {
+        let dir = temp_dir("objects");
+        let world = World::open_or_create(&dir).unwrap();
+        let coord = TileCoord { x: 0, z: 0 };
+        let mut tile = world.load_tile(coord).unwrap();
+        assert!(!tile.objects.is_empty(), "a new tile gets scattered objects");
+
+        // Erase everything and save: loading must not scatter new ones.
+        tile.objects.clear();
+        world.save_tile(coord, &tile).unwrap();
+        assert!(world.load_tile(coord).unwrap().objects.is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 

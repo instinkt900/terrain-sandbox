@@ -8,6 +8,8 @@ use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterCo
 use rapier3d::parry::utils::Array2;
 use rapier3d::prelude::*;
 
+use crate::objects::ObjectInstance;
+use crate::objects::library::ModelLibrary;
 use crate::terrain::heightmap::Heightmap;
 use crate::world::TileCoord;
 use crate::world::consts::TILE_SIZE;
@@ -63,6 +65,8 @@ pub struct Physics {
     narrow_phase: NarrowPhase,
     params: IntegrationParameters,
     tiles: HashMap<TileCoord, ColliderHandle>,
+    /// Object colliders of each tile.
+    objects: HashMap<TileCoord, Vec<ColliderHandle>>,
     /// Changes since the last `flush`, for the broad phase.
     modified: Vec<ColliderHandle>,
     removed: Vec<ColliderHandle>,
@@ -97,6 +101,7 @@ impl Default for Physics {
             narrow_phase: NarrowPhase::new(),
             params: IntegrationParameters::default(),
             tiles: HashMap::new(),
+            objects: HashMap::new(),
             modified: Vec::new(),
             removed: Vec::new(),
             controller,
@@ -121,17 +126,53 @@ impl Physics {
         self.tiles.insert(coord, handle);
     }
 
+    /// Remove a tile's ground and object colliders.
     pub fn remove_tile(&mut self, coord: TileCoord) {
         if let Some(handle) = self.tiles.remove(&coord) {
-            self.colliders.remove(
-                handle,
-                &mut self.islands,
-                &mut self.bodies,
-                &mut self.soft_bodies,
-                false,
-            );
-            self.removed.push(handle);
+            self.remove_collider(handle);
         }
+        for handle in self.objects.remove(&coord).unwrap_or_default() {
+            self.remove_collider(handle);
+        }
+    }
+
+    fn remove_collider(&mut self, handle: ColliderHandle) {
+        self.colliders.remove(
+            handle,
+            &mut self.islands,
+            &mut self.bodies,
+            &mut self.soft_bodies,
+            false,
+        );
+        self.removed.push(handle);
+    }
+
+    /// Replace a tile's object colliders. Positions in `objects` are in tile space.
+    pub fn set_tile_objects(
+        &mut self,
+        coord: TileCoord,
+        objects: &[ObjectInstance],
+        library: &ModelLibrary,
+    ) {
+        for handle in self.objects.remove(&coord).unwrap_or_default() {
+            self.remove_collider(handle);
+        }
+        let (ox, oz) = coord.origin();
+        let mut handles = Vec::new();
+        for object in objects {
+            let [x, y, z] = object.position;
+            let position = Vec3::new(ox + x, y, oz + z);
+            if let Some(collider) = object_collider(object, position, library) {
+                let handle = self.colliders.insert(collider);
+                self.modified.push(handle);
+                handles.push(handle);
+            }
+        }
+        self.objects.insert(coord, handles);
+    }
+
+    pub fn object_collider_count(&self) -> usize {
+        self.objects.values().map(Vec::len).sum()
     }
 
     pub fn tile_count(&self) -> usize {
@@ -198,6 +239,42 @@ impl Physics {
             .cast_ray(&ray, max, true)
             .map(|(_, distance)| distance)
     }
+}
+
+/// A simple collision shape for an object, from its model name:
+/// - trees: a cylinder for the trunk only, so you can walk under the branches,
+/// - bushes: nothing, you walk through them,
+/// - everything else: the convex hull of the model (a shrink-wrap around its vertices).
+fn object_collider(
+    object: &ObjectInstance,
+    position: Vec3,
+    library: &ModelLibrary,
+) -> Option<Collider> {
+    let s = object.scale;
+    if object.model.contains("bush") {
+        return None;
+    }
+    if object.model.contains("tree") {
+        let (half_height, radius) = (1.5 * s, 0.3 * s);
+        let center = position + Vec3::Y * half_height;
+        return Some(
+            ColliderBuilder::cylinder(half_height, radius)
+                .translation(to_rapier(center))
+                .build(),
+        );
+    }
+    let mesh = &library.meshes[library.index_of(&object.model)?];
+    let rotation = glam::Quat::from_rotation_y(object.yaw);
+    let points: Vec<Vector> = mesh
+        .vertices
+        .iter()
+        .map(|v| to_rapier(rotation * (Vec3::from(v.position) * s)))
+        .collect();
+    Some(
+        ColliderBuilder::convex_hull(&points)?
+            .translation(to_rapier(position))
+            .build(),
+    )
 }
 
 #[cfg(test)]
@@ -274,6 +351,42 @@ mod tests {
             "climbed the cliff: feet at {}",
             character.feet().y
         );
+    }
+
+    #[test]
+    fn trees_and_rocks_block_bushes_do_not() {
+        let mut library = ModelLibrary::default();
+        library.add("rock".into(), crate::objects::shapes::rock());
+        let mut physics = physics_with(Heightmap::from_fn(TILE_VERTS, VERTEX_SPACING, |_, _| 0.0));
+        let object = |model: &str, x: f32| ObjectInstance {
+            model: model.into(),
+            position: [x, 0.0, 100.0],
+            yaw: 0.0,
+            scale: 1.0,
+        };
+        let objects = [
+            object("tree_pine", 50.0),
+            object("rock", 80.0),
+            object("bush", 110.0),
+        ];
+        physics.set_tile_objects(HOME, &objects, &library);
+        assert_eq!(physics.object_collider_count(), 2);
+
+        let down = |physics: &mut Physics, x: f32| {
+            physics.cast_ray(Vec3::new(x, 10.0, 100.0), Vec3::NEG_Y, 20.0)
+        };
+        assert!(
+            down(&mut physics, 50.0).unwrap() < 8.0,
+            "hits the trunk top, not the ground"
+        );
+        assert!(down(&mut physics, 80.0).unwrap() < 9.9, "hits the rock");
+        assert!(
+            (down(&mut physics, 110.0).unwrap() - 10.0).abs() < 0.01,
+            "goes through the bush"
+        );
+
+        physics.remove_tile(HOME);
+        assert_eq!(physics.object_collider_count(), 0);
     }
 
     #[test]

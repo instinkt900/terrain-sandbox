@@ -13,19 +13,33 @@
 //! | per chunk:       |                                                   |
 //! |   4              |   layer ids (u8 × 4)                              |
 //! |   4 × 64 × 64    |   weights (u8 × 4 per texel), row by row          |
+//! | 4                | object count (u32)              (version 2 and up) |
+//! | per object:      |                                                   |
+//! |   2 + n          |   model name: length (u16), then UTF-8 bytes      |
+//! |   4 × 5          |   x, y, z (tile space), yaw, scale (f32)          |
 
 use std::fmt;
 use std::io::{self, Read, Write};
 
 use super::TileCoord;
 use super::consts::{CHUNKS_PER_TILE, TILE_VERTS, VERTEX_SPACING, WEIGHT_RES};
+use crate::objects::ObjectInstance;
 use crate::terrain::heightmap::Heightmap;
 use crate::terrain::layers::ChunkLayers;
 use crate::terrain::tile::TerrainTile;
 
 const MAGIC: &[u8; 4] = b"TSTL";
 /// Change this when the layout changes, and keep code to read the old versions.
-pub const VERSION: u32 = 1;
+/// Version 1: heights and layers. Version 2: adds objects.
+pub const VERSION: u32 = 2;
+
+/// What `read_tile` found.
+pub struct TileFile {
+    pub coord: TileCoord,
+    pub tile: TerrainTile,
+    /// The file's format version. Version 1 files have no objects.
+    pub version: u32,
+}
 
 /// Everything that can go wrong when reading a tile file.
 #[derive(Debug)]
@@ -82,17 +96,33 @@ pub fn write_tile(out: &mut impl Write, coord: TileCoord, tile: &TerrainTile) ->
             out.write_all(texel)?;
         }
     }
+    out.write_all(&(tile.objects.len() as u32).to_le_bytes())?;
+    for object in &tile.objects {
+        let name = object.model.as_bytes();
+        let len = u16::try_from(name.len()).map_err(|_| io::Error::other("model name too long"))?;
+        out.write_all(&len.to_le_bytes())?;
+        out.write_all(name)?;
+        for v in [
+            object.position[0],
+            object.position[1],
+            object.position[2],
+            object.yaw,
+            object.scale,
+        ] {
+            out.write_all(&v.to_le_bytes())?;
+        }
+    }
     Ok(())
 }
 
-pub fn read_tile(input: &mut impl Read) -> Result<(TileCoord, TerrainTile), TileFileError> {
+pub fn read_tile(input: &mut impl Read) -> Result<TileFile, TileFileError> {
     let mut magic = [0; 4];
     input.read_exact(&mut magic)?;
     if &magic != MAGIC {
         return Err(TileFileError::NotATileFile);
     }
     let version = read_u32(input)?;
-    if version != VERSION {
+    if !(1..=VERSION).contains(&version) {
         return Err(TileFileError::UnsupportedVersion(version));
     }
     let coord = TileCoord {
@@ -124,19 +154,46 @@ pub fn read_tile(input: &mut impl Read) -> Result<(TileCoord, TerrainTile), Tile
         layers.push(ChunkLayers { ids, weights });
     }
 
+    // Version 2 added objects. Older files simply have none.
+    let mut objects = Vec::new();
+    if version >= 2 {
+        let count = read_u32(input)? as usize;
+        // Do not trust the count for the allocation: a broken file could say "4 billion".
+        objects.reserve(count.min(100_000));
+        for _ in 0..count {
+            let mut len = [0; 2];
+            input.read_exact(&mut len)?;
+            let mut name = vec![0; u16::from_le_bytes(len) as usize];
+            input.read_exact(&mut name)?;
+            let model = String::from_utf8(name)
+                .map_err(|_| TileFileError::Io(io::Error::other("model name is not UTF-8")))?;
+            let mut v = [0.0; 5];
+            for value in &mut v {
+                *value = f32::from_le_bytes(read_u32(input)?.to_le_bytes());
+            }
+            objects.push(ObjectInstance {
+                model,
+                position: [v[0], v[1], v[2]],
+                yaw: v[3],
+                scale: v[4],
+            });
+        }
+    }
+
     let heights = Heightmap {
         size,
         spacing: VERTEX_SPACING,
         heights,
     };
-    Ok((
+    Ok(TileFile {
         coord,
-        TerrainTile {
+        tile: TerrainTile {
             heights,
             layers,
-            objects: Vec::new(),
+            objects,
         },
-    ))
+        version,
+    })
 }
 
 fn read_u32(input: &mut impl Read) -> io::Result<u32> {
@@ -171,7 +228,28 @@ mod tests {
         tile.heights.set(256, 256, -3.0);
         tile.layers[7].ids = [1, 2, 3, 4];
         tile.layers[7].weights[100] = [10, 20, 30, 195];
+        tile.objects.push(ObjectInstance {
+            model: "tree_pine".into(),
+            position: [1.0, 2.0, 3.0],
+            yaw: 0.5,
+            scale: 1.25,
+        });
         tile
+    }
+
+    /// The version 1 layout, as chapter 10 wrote it, to test that old files still load.
+    fn write_version_1(tile: &TerrainTile) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        write_tile(&mut bytes, TileCoord { x: 0, z: 0 }, tile).unwrap();
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        // Version 1 ends after the layers: drop the object block.
+        let object_bytes = 4 + tile
+            .objects
+            .iter()
+            .map(|o| 2 + o.model.len() + 20)
+            .sum::<usize>();
+        bytes.truncate(bytes.len() - object_bytes);
+        bytes
     }
 
     #[test]
@@ -180,10 +258,21 @@ mod tests {
         let mut bytes = Vec::new();
         write_tile(&mut bytes, TileCoord { x: -2, z: 5 }, &tile).unwrap();
 
-        let (coord, loaded) = read_tile(&mut bytes.as_slice()).unwrap();
-        assert_eq!(coord, TileCoord { x: -2, z: 5 });
-        assert_eq!(loaded.heights.heights, tile.heights.heights);
-        assert_eq!(loaded.layers, tile.layers);
+        let file = read_tile(&mut bytes.as_slice()).unwrap();
+        assert_eq!(file.coord, TileCoord { x: -2, z: 5 });
+        assert_eq!(file.version, VERSION);
+        assert_eq!(file.tile.heights.heights, tile.heights.heights);
+        assert_eq!(file.tile.layers, tile.layers);
+        assert_eq!(file.tile.objects, tile.objects);
+    }
+
+    #[test]
+    fn version_1_files_still_load() {
+        let tile = sample_tile();
+        let file = read_tile(&mut write_version_1(&tile).as_slice()).unwrap();
+        assert_eq!(file.version, 1);
+        assert_eq!(file.tile.heights.heights, tile.heights.heights);
+        assert!(file.tile.objects.is_empty());
     }
 
     #[test]
@@ -193,7 +282,8 @@ mod tests {
         let header = 4 + 4 + 8 + 4;
         let heights = 257 * 257 * 4;
         let chunks = 4 + 256 * (4 + 64 * 64 * 4);
-        assert_eq!(bytes.len(), header + heights + chunks);
+        let objects = 4 + (2 + "tree_pine".len() + 5 * 4);
+        assert_eq!(bytes.len(), header + heights + chunks + objects);
     }
 
     #[test]
