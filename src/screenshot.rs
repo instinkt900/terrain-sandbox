@@ -63,6 +63,7 @@ pub fn save(
     let (light, weather) = ZoneSet::load_default().blend_at(&tiles, camera.position, hour);
     renderer.light = light;
     renderer.weather = weather;
+    renderer.settle_weather();
     let pixels = render_to_pixels(&gpu, &mut renderer, camera, width, height);
     image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)
         .with_context(|| format!("writing {}", path.display()))?;

@@ -20,6 +20,7 @@ use crate::terrain::horizon::HorizonPass;
 use crate::terrain::pass::{DrawStats, TerrainPass};
 use crate::terrain::tile::TerrainTile;
 use crate::water::WaterPass;
+use crate::weather::WeatherPass;
 use crate::world::TileCoord;
 use crate::world::consts::TILE_CELLS;
 use crate::world::tiles::TileMap;
@@ -70,6 +71,13 @@ pub struct Renderer {
     sky: SkyPass,
     tonemap: TonemapPass,
     water: WaterPass,
+    weather_pass: WeatherPass,
+    /// How wet the ground is (0..1): rises while it rains, dries slowly after.
+    wetness: f32,
+    /// How much snow lies on the ground (0..1).
+    snow_cover: f32,
+    /// `time` at the last frame, to find the frame time.
+    last_time: f32,
     /// The scene is drawn here, then tonemapped to the output.
     hdr_view: wgpu::TextureView,
     shadow_map: ShadowMap,
@@ -124,6 +132,7 @@ impl Renderer {
         let cover = CoverPass::new(gpu, format, &globals.layout, 1)?;
         let sky = SkyPass::new(&gpu.device, &globals.layout)?;
         let water = WaterPass::new(&gpu.device, format, &globals.layout)?;
+        let weather_pass = WeatherPass::new(&gpu.device, &gpu.queue, format, &globals.layout)?;
         let hdr_view = create_hdr_target(gpu, width, height);
         let tonemap = TonemapPass::new(&gpu.device, output_format, &globals.layout, &hdr_view)?;
         Ok(Self {
@@ -135,6 +144,10 @@ impl Renderer {
             sky,
             tonemap,
             water,
+            weather_pass,
+            wetness: 0.0,
+            snow_cover: 0.0,
+            last_time: 0.0,
             hdr_view,
             shadow_map,
             shadows: true,
@@ -305,6 +318,13 @@ impl Renderer {
         }
     }
 
+    /// Set the ground's wetness and snow cover to match the weather at once, with no waiting
+    /// (screenshots, tests).
+    pub fn settle_weather(&mut self) {
+        self.wetness = self.weather.rain.min(1.0);
+        self.snow_cover = self.weather.snow.min(1.0);
+    }
+
     /// Make ground cover near the camera: up to `budget` chunks per call.
     pub fn update_cover(&mut self, tiles: &TileMap, camera_pos: Vec3, budget: usize) {
         self.cover.update(tiles, camera_pos, budget);
@@ -322,7 +342,8 @@ impl Renderer {
                 .and_then(|()| self.cover.reload_shader(&gpu.device, name))
                 .and_then(|()| self.sky.reload_shader(&gpu.device, name))
                 .and_then(|()| self.tonemap.reload_shader(&gpu.device, name))
-                .and_then(|()| self.water.reload_shader(&gpu.device, name));
+                .and_then(|()| self.water.reload_shader(&gpu.device, name))
+                .and_then(|()| self.weather_pass.reload_shader(&gpu.device, name));
             match result {
                 Ok(()) => {
                     log::info!("reloaded {name}");
@@ -367,10 +388,35 @@ impl Renderer {
         let dir = self.wind_dir;
         uniform.time_wind = [self.time, self.weather.wind, dir.x, dir.y];
         uniform.editor_view[0] = if self.show_zones { 1.0 } else { 0.0 };
+
+        // Wetness and snow cover follow the weather slowly: wet in about 20 s, dry in about a minute.
+        let dt = (self.time - self.last_time).clamp(0.0, 0.1);
+        self.last_time = self.time;
+        let approach = |value: f32, target: f32, up: f32, down: f32| {
+            let rate = if target > value { up } else { down };
+            value + (target - value) * (rate * dt).min(1.0)
+        };
+        self.wetness = approach(
+            self.wetness,
+            self.weather.rain.min(1.0),
+            1.0 / 20.0,
+            1.0 / 60.0,
+        );
+        self.snow_cover = approach(
+            self.snow_cover,
+            self.weather.snow.min(1.0),
+            1.0 / 30.0,
+            1.0 / 90.0,
+        );
+        let w = &self.weather;
+        uniform.weather = [w.rain, w.snow, self.wetness, self.snow_cover];
         self.globals.update(&gpu.queue, &uniform);
         self.terrain.prepare(&gpu.queue, camera.position);
         self.debug.upload(&gpu.queue, camera.position);
         self.water.prepare(gpu, camera.position);
+        let wind = self.wind_dir * self.weather.wind * 8.0; // up to 8 m/s
+        self.weather_pass
+            .update(gpu, encoder, camera.position, wind, dt, self.time);
         let objects = self
             .objects
             .prepare(gpu, camera.position, &frustum, self.shadow_map.radius);
@@ -426,6 +472,8 @@ impl Renderer {
         // See-through, so after everything solid. (The horizon and sky only fill empty pixels,
         // so drawing them after the water is fine.)
         self.water.draw(&mut pass);
+        self.weather_pass
+            .draw(&mut pass, self.weather.rain, self.weather.snow);
         // Where anything is in front, the depth test skips the horizon, and then the sky.
         self.horizon.draw(&mut pass);
         self.sky.draw(&mut pass);

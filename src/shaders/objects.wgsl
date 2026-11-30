@@ -54,7 +54,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if in.fade < dither(in.clip_position.xy) {
         discard;
     }
-    let lit = shade(in.color, normalize(in.normal), in.relative);
+    let n = normalize(in.normal);
+    let lit = shade(weathered(in.color, n), n, in.relative);
     return vec4<f32>(apply_fog(lit, in.relative), 1.0);
 }
 
