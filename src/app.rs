@@ -193,7 +193,10 @@ impl State {
         };
         let walk = self.controller.walk_velocity(&self.camera);
         let jump = self.controller.is_down(KeyCode::Space);
-        self.physics.move_character(character, walk, jump, dt);
+        let p = character.position;
+        let water = self.tiles.water_at(p.x, p.z);
+        self.physics
+            .move_character(character, walk, jump, dt, water);
 
         // The camera looks at the head from behind, and moves in if the ground is in the way.
         let head = character.position + Vec3::Y * Character::EYE_HEIGHT;

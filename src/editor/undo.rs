@@ -19,11 +19,17 @@ pub struct Changed {
     pub objects: bool,
     /// The tile's chunk zone ids changed.
     pub zones: bool,
+    /// The tile's water changed.
+    pub water: bool,
 }
 
 impl Changed {
     pub fn is_empty(&self) -> bool {
-        self.heights.is_none() && self.layers.is_empty() && !self.objects && !self.zones
+        self.heights.is_none()
+            && self.layers.is_empty()
+            && !self.objects
+            && !self.zones
+            && !self.water
     }
 }
 
@@ -211,6 +217,37 @@ impl Edit for ZoneEdit {
     }
     fn name(&self) -> &'static str {
         "zones"
+    }
+}
+
+/// A water stroke on one tile: each chunk's water level, before and after.
+pub struct WaterEdit {
+    pub coord: TileCoord,
+    pub before: Vec<Option<f32>>,
+    pub after: Vec<Option<f32>>,
+}
+
+impl WaterEdit {
+    fn write(&self, tiles: &mut TileMap, water: &[Option<f32>]) -> TileChanges {
+        with_tile(tiles, self.coord, |tile| {
+            tile.water = water.to_vec();
+            Changed {
+                water: true,
+                ..Default::default()
+            }
+        })
+    }
+}
+
+impl Edit for WaterEdit {
+    fn undo(&self, tiles: &mut TileMap) -> TileChanges {
+        self.write(tiles, &self.before)
+    }
+    fn redo(&self, tiles: &mut TileMap) -> TileChanges {
+        self.write(tiles, &self.after)
+    }
+    fn name(&self) -> &'static str {
+        "water"
     }
 }
 
