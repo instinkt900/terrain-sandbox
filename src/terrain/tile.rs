@@ -43,6 +43,11 @@ impl TerrainTile {
         cz * CHUNKS_PER_TILE + cx
     }
 
+    /// The opposite of `chunk_index`.
+    pub fn chunk_coords(index: usize) -> (usize, usize) {
+        (index % CHUNKS_PER_TILE, index / CHUNKS_PER_TILE)
+    }
+
     /// Paint every chunk with grass, dirt, rock and sand from the shape of the ground:
     /// rock on steep slopes, sand low down, dirt in noisy patches, grass everywhere else.
     pub fn auto_paint(&mut self, seed: u32) {

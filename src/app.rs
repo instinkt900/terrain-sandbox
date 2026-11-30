@@ -7,7 +7,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use glam::Vec2;
@@ -15,6 +15,7 @@ use glam::Vec2;
 use crate::camera::{Camera, CameraController};
 use crate::editor::Editor;
 use crate::editor::pick::pick_terrain;
+use crate::editor::undo::Changed;
 use crate::gpu::Gpu;
 use crate::renderer::{RenderStats, Renderer};
 use crate::shader::ShaderWatcher;
@@ -44,6 +45,8 @@ struct State {
     cursor: Option<Vec2>,
     /// Left button held, and the press started in the world (not on a panel).
     editing: bool,
+    /// Shift, Ctrl, Alt, Super: for shortcuts.
+    modifiers: ModifiersState,
     last_frame: Instant,
 }
 
@@ -84,6 +87,7 @@ impl State {
             editor: Editor::default(),
             cursor: None,
             editing: false,
+            modifiers: ModifiersState::empty(),
             last_frame: Instant::now(),
         })
     }
@@ -116,12 +120,10 @@ impl State {
             }
             _ => None,
         };
-        if let Some(changed) = self
+        let changed = self
             .editor
-            .update(&mut self.renderer.tile, hit, self.editing, dt)
-        {
-            self.renderer.update_terrain(&self.gpu, changed);
-        }
+            .update(&mut self.renderer.tile, hit, self.editing, dt);
+        self.renderer.apply_changes(&self.gpu, &changed);
         self.renderer.brush_ring = hit.map(|p| (p, self.editor.brush.radius));
 
         if let Some(watcher) = &self.shader_watcher {
@@ -178,6 +180,8 @@ impl State {
             config,
             ..
         } = self;
+        // An undo or redo click in the panel; sent to the GPU after the UI has run.
+        let mut ui_changed = Changed::default();
         overlay.draw(
             gpu,
             window,
@@ -207,11 +211,13 @@ impl State {
                             ui.colored_label(egui::Color32::LIGHT_RED, error);
                         }
                     });
-                egui::Window::new("Sculpt")
+                egui::Window::new("Editor")
                     .default_pos([10.0, 220.0])
-                    .show(ctx, |ui| editor.ui(ui));
+                    .show(ctx, |ui| ui_changed = editor.ui(ui, &mut renderer.tile));
             },
         );
+
+        self.renderer.apply_changes(&self.gpu, &ui_changed);
 
         self.gpu.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
@@ -242,11 +248,21 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => state.resize(size),
+            WindowEvent::ModifiersChanged(modifiers) => state.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } if !used_by_ui => {
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    state
-                        .controller
-                        .key(code, event.state == ElementState::Pressed);
+                    let pressed = event.state == ElementState::Pressed;
+                    if pressed && state.modifiers.control_key() {
+                        // Ctrl+Z undo, Ctrl+Y redo. Ctrl+key is a shortcut, not movement.
+                        let changed = match code {
+                            KeyCode::KeyZ => state.editor.undo(&mut state.renderer.tile),
+                            KeyCode::KeyY => state.editor.redo(&mut state.renderer.tile),
+                            _ => Changed::default(),
+                        };
+                        state.renderer.apply_changes(&state.gpu, &changed);
+                    } else {
+                        state.controller.key(code, pressed);
+                    }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
