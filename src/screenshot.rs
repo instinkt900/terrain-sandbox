@@ -36,6 +36,7 @@ pub fn save(
     camera: &Camera,
     width: u32,
     height: u32,
+    hour: f32,
 ) -> anyhow::Result<()> {
     let gpu = pollster::block_on(Gpu::headless())?;
     let library = ModelLibrary::load_dir(&models_dir())?;
@@ -57,6 +58,7 @@ pub fn save(
     }
     // All the ground cover in reach at once (the app spreads this over frames).
     renderer.update_cover(&tiles, camera.position, usize::MAX);
+    renderer.hour = hour;
     let pixels = render_to_pixels(&gpu, &mut renderer, camera, width, height);
     image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)
         .with_context(|| format!("writing {}", path.display()))?;
@@ -89,13 +91,11 @@ mod tests {
         let pixels = render_to_pixels(&gpu, &mut renderer, &camera, w, h);
         let pixel = |x: u32, y: u32| &pixels[((y * w + x) * 4) as usize..][..3];
 
-        // SKY_COLOR (linear 0.35, 0.55, 0.85) stored in an sRGB texture.
+        // Daytime sky: blue on top.
         let top = pixel(w / 2, 1);
         assert!(
-            top.iter()
-                .zip([160, 196, 237])
-                .all(|(&a, b)| (a as i32 - b).abs() <= 2),
-            "top {top:?}"
+            top[2] > top[0] && top[2] > 120,
+            "top should be blue sky, got {top:?}"
         );
         let bottom = pixel(w / 2, h - 2);
         assert_ne!(bottom, top, "bottom should show the scene, not the sky");

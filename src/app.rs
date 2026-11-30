@@ -73,6 +73,8 @@ struct State {
     library: ModelLibrary,
     /// `Some` in walk mode: the character the camera follows.
     walker: Option<Character>,
+    /// Game hours per real second when the clock runs; 0 = stopped.
+    day_speed: f32,
     last_frame: Instant,
 }
 
@@ -133,6 +135,7 @@ impl State {
             physics: Physics::default(),
             library,
             walker: None,
+            day_speed: 0.0,
             last_frame: Instant::now(),
         })
     }
@@ -270,6 +273,7 @@ impl State {
         self.renderer
             .update_cover(&self.tiles, self.camera.position, 4);
         self.renderer.time += dt;
+        self.renderer.hour = (self.renderer.hour + self.day_speed * dt).rem_euclid(24.0);
 
         // Where is the mouse pointing on the terrain? Not while looking around or over a panel.
         let screen = Vec2::new(self.config.width as f32, self.config.height as f32);
@@ -345,6 +349,7 @@ impl State {
             tiles,
             load_radius,
             library,
+            day_speed,
             ..
         } = self;
         // An undo or redo click in the panel; sent to the GPU after the UI has run.
@@ -379,6 +384,12 @@ impl State {
                             c.drawn, c.chunks
                         ));
                         ui.add(egui::Slider::new(&mut renderer.wind.0, 0.0..=1.0).text("wind"));
+                        ui.add(
+                            egui::Slider::new(&mut renderer.hour, 0.0..=24.0).text("time of day"),
+                        );
+                        ui.add(
+                            egui::Slider::new(day_speed, 0.0..=2.0).text("game hours per second"),
+                        );
                         let o = &render_stats.objects;
                         ui.label(format!(
                             "objects: {} / {} in {} draws",

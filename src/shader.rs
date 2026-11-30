@@ -11,12 +11,51 @@ pub fn shader_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders")
 }
 
-/// Read a shader and check it. The error string is ready to show to a person.
+/// The shared shader file that others `#include`.
+pub const COMMON: &str = "common.wgsl";
+
+/// Read a shader, paste in its `#include "file.wgsl"` lines, and check it.
+/// The error string is ready to show to a person.
 pub fn load_wgsl(name: &str) -> Result<String, String> {
-    let path = shader_dir().join(name);
-    let source = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let source = expand_includes(name, &read(name)?, &mut |n| read(n))?;
     validate_wgsl(name, &source)?;
     Ok(source)
+}
+
+fn read(name: &str) -> Result<String, String> {
+    let path = shader_dir().join(name);
+    std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Replace each line `#include "other.wgsl"` with that file's text. WGSL has no includes, so we
+/// do it ourselves before naga sees the code. One level only: included files may not include.
+pub fn expand_includes(
+    name: &str,
+    source: &str,
+    read: &mut dyn FnMut(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(source.len());
+    for (number, line) in source.lines().enumerate() {
+        match line.trim().strip_prefix("#include") {
+            Some(rest) => {
+                let file = rest.trim().trim_matches('"');
+                let text = read(file).map_err(|e| format!("{name}:{}: {e}", number + 1))?;
+                if text.lines().any(|l| l.trim_start().starts_with("#include")) {
+                    return Err(format!("{file}: included files may not include others"));
+                }
+                out.push_str(&text);
+            }
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Does a change to the file `changed` mean the shader `shader` must be reloaded?
+/// Yes if it is that file, or the common file that every shader includes.
+pub fn affects(changed: &str, shader: &str) -> bool {
+    changed == shader || changed == COMMON
 }
 
 /// Parse and validate WGSL with naga (the shader compiler inside wgpu).
@@ -96,6 +135,26 @@ mod tests {
             }
         }
         assert!(count > 0, "no shaders found");
+    }
+
+    #[test]
+    fn includes_are_pasted_in() {
+        let mut files = |name: &str| match name {
+            "common.wgsl" => Ok("const A: f32 = 1.0;".to_string()),
+            other => Err(format!("{other}: not found")),
+        };
+        let out = expand_includes(
+            "main.wgsl",
+            "#include \"common.wgsl\"\nconst B: f32 = A;",
+            &mut files,
+        )
+        .unwrap();
+        assert_eq!(out, "const A: f32 = 1.0;\nconst B: f32 = A;\n");
+        let err = expand_includes("main.wgsl", "\n#include \"nope.wgsl\"", &mut files).unwrap_err();
+        assert!(
+            err.contains("main.wgsl:2") && err.contains("nope.wgsl"),
+            "{err}"
+        );
     }
 
     #[test]
