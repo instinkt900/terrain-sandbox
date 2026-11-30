@@ -6,6 +6,8 @@ use super::sculpt::VertexRect;
 use crate::terrain::heightmap::Heightmap;
 use crate::terrain::layers::ChunkLayers;
 use crate::terrain::tile::TerrainTile;
+use crate::world::TileCoord;
+use crate::world::tiles::TileMap;
 
 /// What an edit (or its undo) changed, so the renderer knows what to upload.
 #[derive(Debug, Default, PartialEq)]
@@ -20,15 +22,38 @@ impl Changed {
     }
 }
 
+/// What changed in which tile.
+pub type TileChanges = Vec<(TileCoord, Changed)>;
+
 /// Something that can be undone and redone.
 pub trait Edit {
-    fn undo(&self, tile: &mut TerrainTile) -> Changed;
-    fn redo(&self, tile: &mut TerrainTile) -> Changed;
+    fn undo(&self, tiles: &mut TileMap) -> TileChanges;
+    fn redo(&self, tiles: &mut TileMap) -> TileChanges;
     fn name(&self) -> &'static str;
 }
 
-/// A sculpt stroke: the heights in a rectangle, before and after.
+/// Run `f` on a loaded tile and mark it unsaved. If the tile was unloaded since the edit, the
+/// edit cannot be applied: log it and change nothing.
+fn with_tile(
+    tiles: &mut TileMap,
+    coord: TileCoord,
+    f: impl FnOnce(&mut TerrainTile) -> Changed,
+) -> TileChanges {
+    match tiles.tiles.get_mut(&coord) {
+        Some(loaded) => {
+            loaded.unsaved = true;
+            vec![(coord, f(&mut loaded.tile))]
+        }
+        None => {
+            log::warn!("tile {coord:?} is not loaded: cannot undo/redo there");
+            Vec::new()
+        }
+    }
+}
+
+/// A sculpt stroke on one tile: the heights in a rectangle, before and after.
 pub struct HeightEdit {
+    coord: TileCoord,
     rect: VertexRect,
     before: Vec<f32>,
     after: Vec<f32>,
@@ -36,8 +61,9 @@ pub struct HeightEdit {
 
 impl HeightEdit {
     /// `before` is the whole heightmap at the start of the stroke; `now` is the tile at the end.
-    pub fn new(rect: VertexRect, before: &Heightmap, now: &Heightmap) -> Self {
+    pub fn new(coord: TileCoord, rect: VertexRect, before: &Heightmap, now: &Heightmap) -> Self {
         Self {
+            coord,
             rect,
             before: copy_rect(before, rect),
             after: copy_rect(now, rect),
@@ -69,29 +95,30 @@ fn copy_rect(map: &Heightmap, r: VertexRect) -> Vec<f32> {
 }
 
 impl Edit for HeightEdit {
-    fn undo(&self, tile: &mut TerrainTile) -> Changed {
-        self.write(tile, &self.before)
+    fn undo(&self, tiles: &mut TileMap) -> TileChanges {
+        with_tile(tiles, self.coord, |tile| self.write(tile, &self.before))
     }
-    fn redo(&self, tile: &mut TerrainTile) -> Changed {
-        self.write(tile, &self.after)
+    fn redo(&self, tiles: &mut TileMap) -> TileChanges {
+        with_tile(tiles, self.coord, |tile| self.write(tile, &self.after))
     }
     fn name(&self) -> &'static str {
         "sculpt"
     }
 }
 
-/// A paint stroke: the layers of each touched chunk, before and after.
+/// A paint stroke on one tile: the layers of each touched chunk, before and after.
 pub struct PaintEdit {
+    coord: TileCoord,
     chunks: Vec<(usize, ChunkLayers, ChunkLayers)>,
 }
 
 impl PaintEdit {
-    pub fn new(before: HashMap<usize, ChunkLayers>, tile: &TerrainTile) -> Self {
+    pub fn new(coord: TileCoord, before: HashMap<usize, ChunkLayers>, tile: &TerrainTile) -> Self {
         let chunks = before
             .into_iter()
             .map(|(index, old)| (index, old, tile.layers[index].clone()))
             .collect();
-        Self { chunks }
+        Self { coord, chunks }
     }
 
     fn write(&self, tile: &mut TerrainTile, use_after: bool) -> Changed {
@@ -109,14 +136,37 @@ impl PaintEdit {
 }
 
 impl Edit for PaintEdit {
-    fn undo(&self, tile: &mut TerrainTile) -> Changed {
-        self.write(tile, false)
+    fn undo(&self, tiles: &mut TileMap) -> TileChanges {
+        with_tile(tiles, self.coord, |tile| self.write(tile, false))
     }
-    fn redo(&self, tile: &mut TerrainTile) -> Changed {
-        self.write(tile, true)
+    fn redo(&self, tiles: &mut TileMap) -> TileChanges {
+        with_tile(tiles, self.coord, |tile| self.write(tile, true))
     }
     fn name(&self) -> &'static str {
         "paint"
+    }
+}
+
+/// Several edits that undo and redo together: a stroke that crossed a tile edge.
+pub struct EditGroup {
+    pub name: &'static str,
+    pub edits: Vec<Box<dyn Edit>>,
+}
+
+impl Edit for EditGroup {
+    fn undo(&self, tiles: &mut TileMap) -> TileChanges {
+        // Undo in reverse order, in case the edits overlap.
+        self.edits
+            .iter()
+            .rev()
+            .flat_map(|e| e.undo(tiles))
+            .collect()
+    }
+    fn redo(&self, tiles: &mut TileMap) -> TileChanges {
+        self.edits.iter().flat_map(|e| e.redo(tiles)).collect()
+    }
+    fn name(&self) -> &'static str {
+        self.name
     }
 }
 
@@ -134,18 +184,22 @@ impl UndoStack {
         self.undone.clear();
     }
 
-    pub fn undo(&mut self, tile: &mut TerrainTile) -> Option<Changed> {
-        let edit = self.done.pop()?;
-        let changed = edit.undo(tile);
+    pub fn undo(&mut self, tiles: &mut TileMap) -> TileChanges {
+        let Some(edit) = self.done.pop() else {
+            return Vec::new();
+        };
+        let changed = edit.undo(tiles);
         self.undone.push(edit);
-        Some(changed)
+        changed
     }
 
-    pub fn redo(&mut self, tile: &mut TerrainTile) -> Option<Changed> {
-        let edit = self.undone.pop()?;
-        let changed = edit.redo(tile);
+    pub fn redo(&mut self, tiles: &mut TileMap) -> TileChanges {
+        let Some(edit) = self.undone.pop() else {
+            return Vec::new();
+        };
+        let changed = edit.redo(tiles);
         self.done.push(edit);
-        Some(changed)
+        changed
     }
 
     pub fn can_undo(&self) -> Option<&'static str> {
@@ -160,12 +214,37 @@ impl UndoStack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::tiles::LoadedTile;
+
+    const HOME: TileCoord = TileCoord { x: 0, z: 0 };
+
+    fn one_tile() -> TileMap {
+        let mut tiles = TileMap::default();
+        tiles.tiles.insert(
+            HOME,
+            LoadedTile {
+                tile: TerrainTile::flat(),
+                unsaved: false,
+            },
+        );
+        tiles
+    }
+
+    fn heights(tiles: &TileMap) -> &Heightmap {
+        &tiles.get(HOME).unwrap().heights
+    }
 
     #[test]
     fn undo_and_redo_a_height_edit() {
-        let mut tile = TerrainTile::flat();
-        let before = tile.heights.clone();
-        tile.heights.set(5, 6, 3.0);
+        let mut tiles = one_tile();
+        let before = heights(&tiles).clone();
+        tiles
+            .tiles
+            .get_mut(&HOME)
+            .unwrap()
+            .tile
+            .heights
+            .set(5, 6, 3.0);
         let rect = VertexRect {
             x0: 4,
             z0: 4,
@@ -174,47 +253,82 @@ mod tests {
         };
 
         let mut stack = UndoStack::default();
-        stack.push(Box::new(HeightEdit::new(rect, &before, &tile.heights)));
+        stack.push(Box::new(HeightEdit::new(
+            HOME,
+            rect,
+            &before,
+            heights(&tiles),
+        )));
         assert_eq!(stack.can_undo(), Some("sculpt"));
 
-        let changed = stack.undo(&mut tile).unwrap();
-        assert_eq!(changed.heights, Some(rect));
-        assert_eq!(tile.heights.get(5, 6), 0.0);
+        let changed = stack.undo(&mut tiles);
+        assert_eq!(
+            changed,
+            vec![(
+                HOME,
+                Changed {
+                    heights: Some(rect),
+                    layers: vec![]
+                }
+            )]
+        );
+        assert_eq!(heights(&tiles).get(5, 6), 0.0);
+        assert!(tiles.tiles[&HOME].unsaved, "undo is a change to save");
 
-        stack.redo(&mut tile).unwrap();
-        assert_eq!(tile.heights.get(5, 6), 3.0);
-        assert!(stack.redo(&mut tile).is_none(), "nothing left to redo");
+        stack.redo(&mut tiles);
+        assert_eq!(heights(&tiles).get(5, 6), 3.0);
+        assert!(stack.redo(&mut tiles).is_empty(), "nothing left to redo");
     }
 
     #[test]
     fn a_new_edit_clears_redo() {
-        let mut tile = TerrainTile::flat();
+        let mut tiles = one_tile();
         let rect = VertexRect {
             x0: 0,
             z0: 0,
             x1: 1,
             z1: 1,
         };
-        let flat = tile.heights.clone();
+        let flat = heights(&tiles).clone();
         let mut stack = UndoStack::default();
-        stack.push(Box::new(HeightEdit::new(rect, &flat, &flat)));
-        stack.undo(&mut tile);
+        stack.push(Box::new(HeightEdit::new(HOME, rect, &flat, &flat)));
+        stack.undo(&mut tiles);
         assert!(stack.can_redo().is_some());
-        stack.push(Box::new(HeightEdit::new(rect, &flat, &flat)));
+        stack.push(Box::new(HeightEdit::new(HOME, rect, &flat, &flat)));
         assert!(stack.can_redo().is_none());
     }
 
     #[test]
     fn undo_a_paint_edit() {
-        let mut tile = TerrainTile::flat();
+        let mut tiles = one_tile();
         let mut before = HashMap::new();
-        before.insert(17, tile.layers[17].clone());
-        tile.layers[17].ids = [9, 9, 9, 9];
+        before.insert(17, tiles.get(HOME).unwrap().layers[17].clone());
+        tiles.tiles.get_mut(&HOME).unwrap().tile.layers[17].ids = [9, 9, 9, 9];
 
         let mut stack = UndoStack::default();
-        stack.push(Box::new(PaintEdit::new(before, &tile)));
-        let changed = stack.undo(&mut tile).unwrap();
-        assert_eq!(changed.layers, vec![(1, 1)]); // chunk 17 = (1, 1)
-        assert_eq!(tile.layers[17].ids, [0, 0, 0, 0]);
+        stack.push(Box::new(PaintEdit::new(
+            HOME,
+            before,
+            tiles.get(HOME).unwrap(),
+        )));
+        let changed = stack.undo(&mut tiles);
+        assert_eq!(changed[0].1.layers, vec![(1, 1)]); // chunk 17 = (1, 1)
+        assert_eq!(tiles.get(HOME).unwrap().layers[17].ids, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn undo_on_an_unloaded_tile_changes_nothing() {
+        let mut tiles = one_tile();
+        let flat = heights(&tiles).clone();
+        let rect = VertexRect {
+            x0: 0,
+            z0: 0,
+            x1: 1,
+            z1: 1,
+        };
+        let far = TileCoord { x: 9, z: 9 };
+        let mut stack = UndoStack::default();
+        stack.push(Box::new(HeightEdit::new(far, rect, &flat, &flat)));
+        assert!(stack.undo(&mut tiles).is_empty());
     }
 }
