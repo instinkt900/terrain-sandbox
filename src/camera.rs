@@ -129,6 +129,36 @@ impl CameraController {
         camera.pitch = camera.pitch.clamp(-limit, limit);
     }
 
+    pub fn is_down(&self, key: KeyCode) -> bool {
+        self.held.contains(&key)
+    }
+
+    /// Walking input: a horizontal velocity (m/s) from WASD, relative to where the camera looks.
+    /// Shift runs.
+    pub fn walk_velocity(&self, camera: &Camera) -> Vec3 {
+        let flat_forward =
+            Vec3::new(camera.forward().x, 0.0, camera.forward().z).normalize_or_zero();
+        let mut dir = Vec3::ZERO;
+        if self.is_down(KeyCode::KeyW) {
+            dir += flat_forward;
+        }
+        if self.is_down(KeyCode::KeyS) {
+            dir -= flat_forward;
+        }
+        if self.is_down(KeyCode::KeyD) {
+            dir += camera.right();
+        }
+        if self.is_down(KeyCode::KeyA) {
+            dir -= camera.right();
+        }
+        let speed = if self.is_down(KeyCode::ShiftLeft) {
+            8.0
+        } else {
+            4.0
+        };
+        dir.normalize_or_zero() * speed
+    }
+
     /// Move the camera for one frame. `dt` is the frame time in seconds.
     pub fn update(&self, camera: &mut Camera, dt: f32) {
         let mut dir = Vec3::ZERO;
@@ -255,6 +285,19 @@ mod tests {
             "{}",
             ray.dir
         );
+    }
+
+    #[test]
+    fn walking_ignores_pitch() {
+        let cam = Camera {
+            yaw: 0.0,
+            pitch: -1.2,
+            ..Default::default()
+        };
+        let mut ctl = CameraController::default();
+        ctl.key(KeyCode::KeyW, true);
+        let v = ctl.walk_velocity(&cam);
+        assert!((v - Vec3::new(0.0, 0.0, -4.0)).length() < 1e-5, "{v}");
     }
 
     #[test]

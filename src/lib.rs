@@ -1,9 +1,11 @@
 pub mod app;
 pub mod camera;
+pub mod debug_draw;
 pub mod editor;
 pub mod globals;
 pub mod gpu;
 pub mod math;
+pub mod physics;
 pub mod renderer;
 pub mod screenshot;
 pub mod shader;
