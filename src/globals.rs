@@ -14,6 +14,8 @@ pub struct GlobalsUniform {
     pub sun_dir: [f32; 4],
     /// Editor brush ring: [centre x, centre z, radius, 1 = shown / 0 = hidden].
     pub brush: [f32; 4],
+    /// [time in seconds, wind strength 0..1, wind direction x, wind direction z].
+    pub time_wind: [f32; 4],
 }
 
 impl GlobalsUniform {
@@ -23,6 +25,7 @@ impl GlobalsUniform {
             camera_pos: camera_pos.extend(1.0).to_array(),
             sun_dir: sun_dir.normalize().extend(0.0).to_array(),
             brush: [0.0; 4],
+            time_wind: [0.0; 4],
         }
     }
 }

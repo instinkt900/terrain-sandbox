@@ -3,6 +3,7 @@
 use glam::Vec3;
 
 use crate::camera::Camera;
+use crate::cover::pass::{CoverPass, CoverStats};
 use crate::debug_draw::DebugDraw;
 use crate::editor::sculpt::VertexRect;
 use crate::editor::undo::Changed;
@@ -48,6 +49,7 @@ pub const SKY_COLOR: wgpu::Color = wgpu::Color {
 pub struct RenderStats {
     pub terrain: DrawStats,
     pub objects: ObjectStats,
+    pub cover: CoverStats,
     pub tiles: usize,
     pub horizon_triangles: usize,
 }
@@ -57,6 +59,11 @@ pub struct Renderer {
     terrain: TerrainPass,
     horizon: HorizonPass,
     objects: ObjectPass,
+    cover: CoverPass,
+    /// Seconds since start, for animation (wind).
+    pub time: f32,
+    /// Wind strength (0..1) and direction (x, z).
+    pub wind: (f32, glam::Vec2),
     /// Boxes to draw this frame: push to `debug.boxes` before `render`.
     pub debug: DebugDraw,
     depth_view: wgpu::TextureView,
@@ -81,11 +88,15 @@ impl Renderer {
         let horizon = HorizonPass::new(gpu, format, &globals.layout, horizon_heights)?;
         let debug = DebugDraw::new(&gpu.device, format, &globals.layout)?;
         let objects = ObjectPass::new(gpu, format, &globals.layout, library)?;
+        let cover = CoverPass::new(gpu, format, &globals.layout, 1)?;
         Ok(Self {
             globals,
             terrain,
             horizon,
             objects,
+            cover,
+            time: 0.0,
+            wind: (0.5, glam::Vec2::new(0.8, 0.6)),
             debug,
             depth_view: gpu.create_depth_view(width, height),
             size: (width, height),
@@ -169,7 +180,11 @@ impl Renderer {
     /// and upload the layers of every repainted chunk.
     pub fn apply_changes(&mut self, gpu: &Gpu, tiles: &TileMap, changes: &[(TileCoord, Changed)]) {
         for (coord, changed) in changes {
+            // Plants stand on the ground and grow from its textures: remake them where it changed.
+            self.cover
+                .invalidate(*coord, changed.layers.iter().copied());
             if let Some(rect) = changed.heights {
+                self.cover.invalidate(*coord, rect.touched_chunks());
                 self.update_heights(gpu, tiles, *coord, rect);
                 // Heights on or next to a tile edge change the neighbour's normals too.
                 let last = TILE_CELLS;
@@ -225,6 +240,11 @@ impl Renderer {
         }
     }
 
+    /// Make ground cover near the camera: up to `budget` chunks per call.
+    pub fn update_cover(&mut self, tiles: &TileMap, camera_pos: Vec3, budget: usize) {
+        self.cover.update(tiles, camera_pos, budget);
+    }
+
     /// Rebuild the pipelines that use the changed shader files.
     pub fn reload_shaders(&mut self, gpu: &Gpu, changed: &[String]) {
         for name in changed {
@@ -233,7 +253,8 @@ impl Renderer {
                 .reload_shader(&gpu.device, name)
                 .and_then(|()| self.horizon.reload_shader(&gpu.device, name))
                 .and_then(|()| self.debug.reload_shader(&gpu.device, name))
-                .and_then(|()| self.objects.reload_shader(&gpu.device, name));
+                .and_then(|()| self.objects.reload_shader(&gpu.device, name))
+                .and_then(|()| self.cover.reload_shader(&gpu.device, name));
             match result {
                 Ok(()) => {
                     log::info!("reloaded {name}");
@@ -263,10 +284,13 @@ impl Renderer {
         if let Some((center, radius)) = self.brush_ring {
             uniform.brush = [center.x, center.z, radius, 1.0];
         }
+        let (strength, dir) = self.wind;
+        uniform.time_wind = [self.time, strength, dir.x, dir.y];
         self.globals.update(&gpu.queue, &uniform);
         self.terrain.prepare(&gpu.queue, camera.position);
         self.debug.upload(&gpu.queue, camera.position);
         let objects = self.objects.prepare(gpu, camera.position, &frustum);
+        let cover = self.cover.prepare(gpu, camera.position, &frustum);
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene"),
@@ -292,12 +316,14 @@ impl Renderer {
         pass.set_bind_group(0, &self.globals.bind_group, &[]);
         let terrain = self.terrain.draw(&mut pass, &frustum, camera.position);
         self.objects.draw(&mut pass);
+        self.cover.draw(&mut pass);
         self.debug.draw(&mut pass);
         // Last: where anything is in front, the depth test skips the horizon.
         self.horizon.draw(&mut pass);
         RenderStats {
             terrain,
             objects,
+            cover,
             tiles: self.terrain.tile_count(),
             horizon_triangles: self.horizon.triangle_count(),
         }
