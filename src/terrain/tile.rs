@@ -7,8 +7,9 @@ use super::layers::{ChunkLayers, normalize_weights};
 use super::noise;
 use super::textures::{DIRT, GRASS, ROCK, SAND};
 use crate::math::Aabb;
+use crate::world::TileCoord;
 use crate::world::consts::{
-    CHUNK_CELLS, CHUNK_SIZE, CHUNKS_PER_TILE, TILE_VERTS, VERTEX_SPACING, WEIGHT_RES,
+    CHUNK_CELLS, CHUNK_SIZE, CHUNKS_PER_TILE, TILE_SIZE, TILE_VERTS, VERTEX_SPACING, WEIGHT_RES,
 };
 
 pub struct TerrainTile {
@@ -18,16 +19,18 @@ pub struct TerrainTile {
 }
 
 impl TerrainTile {
-    /// A tile of noise hills, painted by slope and height.
-    pub fn generate(seed: u32) -> Self {
+    /// A tile of noise hills, painted by slope and height. The noise uses world positions,
+    /// so neighbouring tiles join up.
+    pub fn generate(seed: u32, coord: TileCoord) -> Self {
+        let (ox, oz) = (coord.x as f32 * TILE_SIZE, coord.z as f32 * TILE_SIZE);
         let heights = Heightmap::from_fn(TILE_VERTS, VERTEX_SPACING, |x, z| {
-            noise::terrain_height(x, z, seed)
+            noise::terrain_height(ox + x, oz + z, seed)
         });
         let mut tile = Self {
             heights,
             layers: vec![ChunkLayers::single(GRASS); CHUNKS_PER_TILE * CHUNKS_PER_TILE],
         };
-        tile.auto_paint(seed);
+        tile.auto_paint(seed, (ox, oz));
         tile
     }
 
@@ -50,7 +53,8 @@ impl TerrainTile {
 
     /// Paint every chunk with grass, dirt, rock and sand from the shape of the ground:
     /// rock on steep slopes, sand low down, dirt in noisy patches, grass everywhere else.
-    pub fn auto_paint(&mut self, seed: u32) {
+    /// `origin` is the tile's corner in world space, for the noise.
+    pub fn auto_paint(&mut self, seed: u32, origin: (f32, f32)) {
         for cz in 0..CHUNKS_PER_TILE {
             for cx in 0..CHUNKS_PER_TILE {
                 let mut layers = ChunkLayers::single(GRASS);
@@ -61,7 +65,8 @@ impl TerrainTile {
                         let texel = CHUNK_SIZE / WEIGHT_RES as f32;
                         let x = cx as f32 * CHUNK_SIZE + (tx as f32 + 0.5) * texel;
                         let z = cz as f32 * CHUNK_SIZE + (tz as f32 + 0.5) * texel;
-                        layers.weights[tz * WEIGHT_RES + tx] = self.ground_weights(x, z, seed);
+                        layers.weights[tz * WEIGHT_RES + tx] =
+                            self.ground_weights(x, z, seed, origin);
                     }
                 }
                 self.layers[Self::chunk_index(cx, cz)] = layers;
@@ -69,8 +74,8 @@ impl TerrainTile {
         }
     }
 
-    /// Weights for [grass, dirt, rock, sand] at one point.
-    fn ground_weights(&self, x: f32, z: f32, seed: u32) -> [u8; 4] {
+    /// Weights for [grass, dirt, rock, sand] at one point (tile space).
+    fn ground_weights(&self, x: f32, z: f32, seed: u32, origin: (f32, f32)) -> [u8; 4] {
         let h = self.heights.sample(x, z);
         // Slope from the height change over one metre in each direction.
         let dx = self.heights.sample(x + 0.5, z) - self.heights.sample(x - 0.5, z);
@@ -79,7 +84,8 @@ impl TerrainTile {
 
         let rock = smoothstep(0.5, 0.9, steepness);
         let sand = smoothstep(20.0, 12.0, h) * (1.0 - rock);
-        let patches = noise::fbm(x / 20.0, z / 20.0, seed + 7, 3);
+        let (wx, wz) = (origin.0 + x, origin.1 + z);
+        let patches = noise::fbm(wx / 20.0, wz / 20.0, seed + 7, 3);
         let dirt = smoothstep(0.1, 0.4, patches) * (1.0 - rock) * (1.0 - sand);
         let grass = (1.0 - rock - sand - dirt).max(0.0);
         normalize_weights([grass, dirt, rock, sand])
@@ -139,9 +145,9 @@ mod tests {
             heights,
             ..TerrainTile::flat()
         };
-        tile.auto_paint(1);
-        let flat = tile.ground_weights(40.0, 40.0, 1);
-        let cliff = tile.ground_weights(128.0, 40.0, 1);
+        tile.auto_paint(1, (0.0, 0.0));
+        let flat = tile.ground_weights(40.0, 40.0, 1, (0.0, 0.0));
+        let cliff = tile.ground_weights(128.0, 40.0, 1, (0.0, 0.0));
         assert_eq!(flat[2], 0, "no rock on flat ground: {flat:?}");
         assert!(cliff[2] > 200, "rock on the cliff: {cliff:?}");
     }

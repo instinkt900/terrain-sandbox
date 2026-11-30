@@ -1,3 +1,146 @@
-//! World layout: sizes and coordinates shared by every system.
+//! World layout and storage: tile coordinates, the world folder, tile files.
 
 pub mod consts;
+pub mod tile_file;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+
+use crate::terrain::tile::TerrainTile;
+
+/// Which tile, in the world's tile grid. Tile (x, z) covers world x from `x * TILE_SIZE` to
+/// `(x + 1) * TILE_SIZE`, and the same for z.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TileCoord {
+    pub x: i32,
+    pub z: i32,
+}
+
+/// Settings for the whole world, saved as `world.ron`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorldInfo {
+    pub name: String,
+    /// Seed for the noise that makes tiles nobody has edited yet.
+    pub seed: u32,
+}
+
+/// A world on disk:
+///
+/// ```text
+/// <dir>/world.ron
+/// <dir>/tiles/tile_<x>_<z>.bin
+/// ```
+pub struct World {
+    pub dir: PathBuf,
+    pub info: WorldInfo,
+}
+
+impl World {
+    /// The default world folder, inside the project.
+    pub fn default_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("worlds/default")
+    }
+
+    /// Open a world folder, or make a new world there if it has no `world.ron`.
+    pub fn open_or_create(dir: &Path) -> anyhow::Result<Self> {
+        let info_path = dir.join("world.ron");
+        let info = if info_path.exists() {
+            let text = fs::read_to_string(&info_path)?;
+            ron::from_str(&text).with_context(|| format!("reading {}", info_path.display()))?
+        } else {
+            let info = WorldInfo {
+                name: "default".into(),
+                seed: 1,
+            };
+            fs::create_dir_all(dir.join("tiles"))?;
+            let text = ron::ser::to_string_pretty(&info, Default::default())?;
+            fs::write(&info_path, text)?;
+            log::info!("made a new world in {}", dir.display());
+            info
+        };
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            info,
+        })
+    }
+
+    pub fn tile_path(&self, coord: TileCoord) -> PathBuf {
+        self.dir
+            .join("tiles")
+            .join(format!("tile_{}_{}.bin", coord.x, coord.z))
+    }
+
+    /// Load a saved tile, or make it from noise if it was never saved.
+    pub fn load_tile(&self, coord: TileCoord) -> anyhow::Result<TerrainTile> {
+        let path = self.tile_path(coord);
+        if !path.exists() {
+            return Ok(TerrainTile::generate(self.info.seed, coord));
+        }
+        let mut file = std::io::BufReader::new(fs::File::open(&path)?);
+        let (stored, tile) = tile_file::read_tile(&mut file)
+            .with_context(|| format!("reading {}", path.display()))?;
+        anyhow::ensure!(stored == coord, "{} holds tile {stored:?}", path.display());
+        Ok(tile)
+    }
+
+    /// Save a tile. Writes a temporary file first and then renames it, so a crash while saving
+    /// never leaves a half-written tile behind.
+    pub fn save_tile(&self, coord: TileCoord, tile: &TerrainTile) -> anyhow::Result<()> {
+        let path = self.tile_path(coord);
+        let temp = path.with_extension("bin.tmp");
+        {
+            let mut file = std::io::BufWriter::new(fs::File::create(&temp)?);
+            tile_file::write_tile(&mut file, coord, tile)?;
+            std::io::Write::flush(&mut file)?;
+        }
+        fs::rename(&temp, &path)?;
+        log::info!("saved {}", path.display());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh, empty folder for one test.
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "terrain-sandbox-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn new_world_writes_its_info() {
+        let dir = temp_dir("info");
+        let world = World::open_or_create(&dir).unwrap();
+        assert!(dir.join("world.ron").exists());
+        let again = World::open_or_create(&dir).unwrap();
+        assert_eq!(again.info, world.info);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn saved_tiles_load_back_and_unsaved_tiles_are_generated() {
+        let dir = temp_dir("tiles");
+        let world = World::open_or_create(&dir).unwrap();
+        let coord = TileCoord { x: 1, z: -1 };
+
+        let generated = world.load_tile(coord).unwrap();
+        let mut edited = TerrainTile::generate(world.info.seed, coord);
+        edited.heights.set(10, 10, 500.0);
+        assert_ne!(generated.heights.get(10, 10), 500.0);
+
+        world.save_tile(coord, &edited).unwrap();
+        let loaded = world.load_tile(coord).unwrap();
+        assert_eq!(loaded.heights.get(10, 10), 500.0);
+        assert!(!world.tile_path(coord).with_extension("bin.tmp").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

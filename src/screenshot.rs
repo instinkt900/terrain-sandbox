@@ -7,6 +7,7 @@ use anyhow::Context;
 use crate::camera::Camera;
 use crate::gpu::Gpu;
 use crate::renderer::Renderer;
+use crate::world::{TileCoord, World};
 
 /// sRGB, like the window surface, so the PNG looks the same as the screen.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -26,9 +27,16 @@ pub fn render_to_pixels(
     gpu.read_texture_rgba8(&target)
 }
 
-pub fn save(path: &Path, camera: &Camera, width: u32, height: u32) -> anyhow::Result<()> {
+pub fn save(
+    world: &World,
+    path: &Path,
+    camera: &Camera,
+    width: u32,
+    height: u32,
+) -> anyhow::Result<()> {
     let gpu = pollster::block_on(Gpu::headless())?;
-    let renderer = Renderer::new(&gpu, FORMAT, width, height)?;
+    let tile = world.load_tile(TileCoord { x: 0, z: 0 })?;
+    let renderer = Renderer::new(&gpu, FORMAT, width, height, tile)?;
     let pixels = render_to_pixels(&gpu, &renderer, camera, width, height);
     image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)
         .with_context(|| format!("writing {}", path.display()))?;
@@ -45,7 +53,8 @@ mod tests {
     fn default_view_has_sky_above_and_scene_below() {
         let gpu = pollster::block_on(Gpu::headless()).unwrap();
         let (w, h) = (64, 64);
-        let renderer = Renderer::new(&gpu, FORMAT, w, h).unwrap();
+        let tile = crate::terrain::tile::TerrainTile::generate(1, TileCoord { x: 0, z: 0 });
+        let renderer = Renderer::new(&gpu, FORMAT, w, h, tile).unwrap();
         // Above the middle of the terrain, looking a little down.
         let camera = Camera {
             position: glam::Vec3::new(128.0, 60.0, 128.0),

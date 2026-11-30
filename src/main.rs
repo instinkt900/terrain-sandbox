@@ -3,12 +3,14 @@ use std::path::PathBuf;
 use glam::Vec3;
 use terrain_sandbox::app::App;
 use terrain_sandbox::camera::Camera;
+use terrain_sandbox::world::World;
 use winit::event_loop::EventLoop;
 
 /// Command line:
 ///   terrain-sandbox                                  open the window
 ///   terrain-sandbox --screenshot out.png             render one frame to a PNG, no window
 ///       [--camera x,y,z,yaw_deg,pitch_deg] [--size 1280x720]
+///   --world DIR                                      world folder (default: worlds/default)
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn"),
@@ -22,6 +24,11 @@ fn main() -> anyhow::Result<()> {
             .and_then(|i| args.get(i + 1))
     };
 
+    let world_dir = value_of("--world")
+        .map(PathBuf::from)
+        .unwrap_or_else(World::default_dir);
+    let world = World::open_or_create(&world_dir)?;
+
     if let Some(path) = value_of("--screenshot") {
         let camera = match value_of("--camera") {
             Some(text) => parse_camera(text)?,
@@ -31,11 +38,17 @@ fn main() -> anyhow::Result<()> {
             Some(text) => parse_size(text)?,
             None => (1280, 720),
         };
-        return terrain_sandbox::screenshot::save(&PathBuf::from(path), &camera, width, height);
+        return terrain_sandbox::screenshot::save(
+            &world,
+            &PathBuf::from(path),
+            &camera,
+            width,
+            height,
+        );
     }
 
     let event_loop = EventLoop::new()?;
-    let mut app = App::default();
+    let mut app = App::new(world);
     event_loop.run_app(&mut app)?;
     Ok(())
 }
