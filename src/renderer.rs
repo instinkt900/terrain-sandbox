@@ -53,9 +53,9 @@ impl Renderer {
         format: wgpu::TextureFormat,
         width: u32,
         height: u32,
+        tile: TerrainTile,
     ) -> anyhow::Result<Self> {
         let globals = Globals::new(&gpu.device);
-        let tile = TerrainTile::generate(1);
         let terrain = TerrainPass::new(gpu, format, &globals.layout, &tile)?;
         Ok(Self {
             globals,
@@ -153,12 +153,14 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::TileCoord;
 
     #[test]
     fn culling_draws_some_chunks_but_not_all() {
         let gpu = pollster::block_on(Gpu::headless()).unwrap();
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let renderer = Renderer::new(&gpu, format, 64, 64).unwrap();
+        let tile = TerrainTile::generate(1, TileCoord { x: 0, z: 0 });
+        let renderer = Renderer::new(&gpu, format, 64, 64, tile).unwrap();
         let target = gpu.create_target(64, 64, format);
         let view = target.create_view(&Default::default());
 

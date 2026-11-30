@@ -14,6 +14,12 @@ pub struct Changed {
     pub layers: Vec<(usize, usize)>,
 }
 
+impl Changed {
+    pub fn is_empty(&self) -> bool {
+        self.heights.is_none() && self.layers.is_empty()
+    }
+}
+
 /// Something that can be undone and redone.
 pub trait Edit {
     fn undo(&self, tile: &mut TerrainTile) -> Changed;

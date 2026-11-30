@@ -20,12 +20,26 @@ use crate::gpu::Gpu;
 use crate::renderer::{RenderStats, Renderer};
 use crate::shader::ShaderWatcher;
 use crate::ui::{FrameStats, Overlay};
+use crate::world::{TileCoord, World};
 
 /// Top-level app. The window only exists after `resumed`, so state is optional.
-#[derive(Default)]
 pub struct App {
+    /// The world, until `resumed` moves it into the state.
+    world: Option<World>,
     state: Option<State>,
 }
+
+impl App {
+    pub fn new(world: World) -> Self {
+        Self {
+            world: Some(world),
+            state: None,
+        }
+    }
+}
+
+/// The one tile we edit, until chapter 11 adds more.
+const HOME_TILE: TileCoord = TileCoord { x: 0, z: 0 };
 
 /// Everything that needs a window.
 struct State {
@@ -47,11 +61,14 @@ struct State {
     editing: bool,
     /// Shift, Ctrl, Alt, Super: for shortcuts.
     modifiers: ModifiersState,
+    world: World,
+    /// The tile has changes that are not saved yet.
+    unsaved: bool,
     last_frame: Instant,
 }
 
 impl State {
-    async fn new(window: Arc<Window>) -> anyhow::Result<Self> {
+    async fn new(window: Arc<Window>, world: World) -> anyhow::Result<Self> {
         let instance = Gpu::create_instance();
         // The surface keeps its own Arc of the window, so it can be 'static.
         let surface = instance.create_surface(window.clone())?;
@@ -65,7 +82,8 @@ impl State {
         config.view_formats.push(config.format.remove_srgb_suffix());
         surface.configure(&gpu.device, &config);
 
-        let renderer = Renderer::new(&gpu, config.format, config.width, config.height)?;
+        let tile = world.load_tile(HOME_TILE)?;
+        let renderer = Renderer::new(&gpu, config.format, config.width, config.height, tile)?;
         let overlay = Overlay::new(&gpu, &window, config.format.remove_srgb_suffix());
         // Hot reload is a dev convenience: run without it if the watch fails.
         let shader_watcher = ShaderWatcher::new()
@@ -88,8 +106,25 @@ impl State {
             cursor: None,
             editing: false,
             modifiers: ModifiersState::empty(),
+            world,
+            unsaved: false,
             last_frame: Instant::now(),
         })
+    }
+
+    fn save(&mut self) {
+        match self.world.save_tile(HOME_TILE, &self.renderer.tile) {
+            Ok(()) => self.unsaved = false,
+            Err(e) => log::error!("save failed: {e:#}"),
+        }
+    }
+
+    /// Upload an edit to the GPU and remember that there is something to save.
+    fn apply(&mut self, changed: &Changed) {
+        if !changed.is_empty() {
+            self.renderer.apply_changes(&self.gpu, changed);
+            self.unsaved = true;
+        }
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -123,7 +158,7 @@ impl State {
         let changed = self
             .editor
             .update(&mut self.renderer.tile, hit, self.editing, dt);
-        self.renderer.apply_changes(&self.gpu, &changed);
+        self.apply(&changed);
         self.renderer.brush_ring = hit.map(|p| (p, self.editor.brush.radius));
 
         if let Some(watcher) = &self.shader_watcher {
@@ -178,10 +213,12 @@ impl State {
             render_stats,
             editor,
             config,
+            unsaved,
             ..
         } = self;
         // An undo or redo click in the panel; sent to the GPU after the UI has run.
         let mut ui_changed = Changed::default();
+        let mut save_clicked = false;
         overlay.draw(
             gpu,
             window,
@@ -207,6 +244,10 @@ impl State {
                         ui.add(
                             egui::Slider::new(&mut controller.speed, 1.0..=200.0).text("speed m/s"),
                         );
+                        ui.horizontal(|ui| {
+                            save_clicked = ui.button("Save (Ctrl+S)").clicked();
+                            ui.label(if *unsaved { "unsaved changes" } else { "saved" });
+                        });
                         if let Some(error) = &renderer.shader_error {
                             ui.colored_label(egui::Color32::LIGHT_RED, error);
                         }
@@ -217,7 +258,10 @@ impl State {
             },
         );
 
-        self.renderer.apply_changes(&self.gpu, &ui_changed);
+        self.apply(&ui_changed);
+        if save_clicked {
+            self.save();
+        }
 
         self.gpu.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
@@ -232,7 +276,8 @@ impl ApplicationHandler for App {
         }
         let attrs = Window::default_attributes().with_title("Terrain Sandbox");
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
-        let state = pollster::block_on(State::new(window)).expect("GPU setup failed");
+        let world = self.world.take().expect("resumed runs once");
+        let state = pollster::block_on(State::new(window, world)).expect("start-up failed");
         state.window.request_redraw();
         self.state = Some(state);
     }
@@ -246,7 +291,12 @@ impl ApplicationHandler for App {
         let used_by_ui = state.overlay.on_window_event(&state.window, &event);
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if state.unsaved {
+                    state.save();
+                }
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => state.resize(size),
             WindowEvent::ModifiersChanged(modifiers) => state.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } if !used_by_ui => {
@@ -257,9 +307,13 @@ impl ApplicationHandler for App {
                         let changed = match code {
                             KeyCode::KeyZ => state.editor.undo(&mut state.renderer.tile),
                             KeyCode::KeyY => state.editor.redo(&mut state.renderer.tile),
+                            KeyCode::KeyS => {
+                                state.save();
+                                Changed::default()
+                            }
                             _ => Changed::default(),
                         };
-                        state.renderer.apply_changes(&state.gpu, &changed);
+                        state.apply(&changed);
                     } else {
                         state.controller.key(code, pressed);
                     }
