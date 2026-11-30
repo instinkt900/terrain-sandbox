@@ -20,6 +20,8 @@ use crate::gpu::Gpu;
 use crate::renderer::{RenderStats, Renderer};
 use crate::shader::ShaderWatcher;
 use crate::ui::{FrameStats, Overlay};
+use crate::world::streaming::Streamer;
+use crate::world::tiles::TileMap;
 use crate::world::{TileCoord, World};
 
 /// Top-level app. The window only exists after `resumed`, so state is optional.
@@ -37,9 +39,6 @@ impl App {
         }
     }
 }
-
-/// The one tile we edit, until chapter 11 adds more.
-const HOME_TILE: TileCoord = TileCoord { x: 0, z: 0 };
 
 /// Everything that needs a window.
 struct State {
@@ -62,8 +61,10 @@ struct State {
     /// Shift, Ctrl, Alt, Super: for shortcuts.
     modifiers: ModifiersState,
     world: World,
-    /// The tile has changes that are not saved yet.
-    unsaved: bool,
+    tiles: TileMap,
+    streamer: Streamer,
+    /// Load tiles up to this many tiles away from the camera.
+    load_radius: i32,
     last_frame: Instant,
 }
 
@@ -82,8 +83,7 @@ impl State {
         config.view_formats.push(config.format.remove_srgb_suffix());
         surface.configure(&gpu.device, &config);
 
-        let tile = world.load_tile(HOME_TILE)?;
-        let renderer = Renderer::new(&gpu, config.format, config.width, config.height, tile)?;
+        let renderer = Renderer::new(&gpu, config.format, config.width, config.height)?;
         let overlay = Overlay::new(&gpu, &window, config.format.remove_srgb_suffix());
         // Hot reload is a dev convenience: run without it if the watch fails.
         let shader_watcher = ShaderWatcher::new()
@@ -106,24 +106,44 @@ impl State {
             cursor: None,
             editing: false,
             modifiers: ModifiersState::empty(),
+            streamer: Streamer::new(world.clone()),
             world,
-            unsaved: false,
+            tiles: TileMap::default(),
+            load_radius: 2,
             last_frame: Instant::now(),
         })
     }
 
+    /// Save every tile with unsaved changes, now (not on the loader thread).
     fn save(&mut self) {
-        match self.world.save_tile(HOME_TILE, &self.renderer.tile) {
-            Ok(()) => self.unsaved = false,
-            Err(e) => log::error!("save failed: {e:#}"),
+        for (coord, loaded) in self.tiles.tiles.iter_mut().filter(|(_, t)| t.unsaved) {
+            match self.world.save_tile(*coord, &loaded.tile) {
+                Ok(()) => loaded.unsaved = false,
+                Err(e) => log::error!("saving {coord:?} failed: {e:#}"),
+            }
         }
     }
 
-    /// Upload an edit to the GPU and remember that there is something to save.
-    fn apply(&mut self, changed: &Changed) {
-        if !changed.is_empty() {
-            self.renderer.apply_changes(&self.gpu, changed);
-            self.unsaved = true;
+    fn unsaved_count(&self) -> usize {
+        self.tiles.tiles.values().filter(|t| t.unsaved).count()
+    }
+
+    /// Upload edits to the GPU.
+    fn apply(&mut self, changes: &[(TileCoord, Changed)]) {
+        self.renderer.apply_changes(&self.gpu, &self.tiles, changes);
+    }
+
+    /// Load the tiles around the camera and unload the far ones.
+    fn stream_tiles(&mut self) {
+        // At most one new tile per frame: each one is 256 vertex buffers and a 4 MB texture.
+        let events =
+            self.streamer
+                .update(self.camera.position, self.load_radius, 1, &mut self.tiles);
+        for coord in events.loaded {
+            self.renderer.add_tile(&self.gpu, &self.tiles, coord);
+        }
+        for coord in events.unloaded {
+            self.renderer.remove_tile(coord);
         }
     }
 
@@ -145,19 +165,18 @@ impl State {
 
         let dt = frame_time.as_secs_f32().min(0.1); // clamp after a stall
         self.controller.update(&mut self.camera, dt);
+        self.stream_tiles();
 
         // Where is the mouse pointing on the terrain? Not while looking around or over a panel.
         let screen = Vec2::new(self.config.width as f32, self.config.height as f32);
         let hit = match self.cursor {
             Some(cursor) if !self.controller.looking && !self.overlay.wants_pointer() => {
                 let ray = self.camera.screen_ray(cursor, screen);
-                pick_terrain(&self.renderer.tile.heights, &ray, 2000.0)
+                pick_terrain(|x, z| self.tiles.height_at(x, z), &ray, 2000.0, 0.5)
             }
             _ => None,
         };
-        let changed = self
-            .editor
-            .update(&mut self.renderer.tile, hit, self.editing, dt);
+        let changed = self.editor.update(&mut self.tiles, hit, self.editing, dt);
         self.apply(&changed);
         self.renderer.brush_ring = hit.map(|p| (p, self.editor.brush.radius));
 
@@ -201,6 +220,8 @@ impl State {
             .renderer
             .render(&self.gpu, &mut encoder, &view, &self.camera);
 
+        let unsaved = self.unsaved_count();
+        let loading = self.streamer.pending_count();
         // Split the borrows: the UI closure reads some fields while the overlay is borrowed mutably.
         let Self {
             overlay,
@@ -213,11 +234,12 @@ impl State {
             render_stats,
             editor,
             config,
-            unsaved,
+            tiles,
+            load_radius,
             ..
         } = self;
         // An undo or redo click in the panel; sent to the GPU after the UI has run.
-        let mut ui_changed = Changed::default();
+        let mut ui_changed = Vec::new();
         let mut save_clicked = false;
         overlay.draw(
             gpu,
@@ -241,12 +263,20 @@ impl State {
                             "chunks: {} / {}",
                             render_stats.chunks_drawn, render_stats.chunks_total
                         ));
+                        ui.label(format!(
+                            "tiles: {} loaded, {loading} loading",
+                            render_stats.tiles
+                        ));
+                        ui.add(egui::Slider::new(load_radius, 1..=4).text("load radius (tiles)"));
                         ui.add(
                             egui::Slider::new(&mut controller.speed, 1.0..=200.0).text("speed m/s"),
                         );
                         ui.horizontal(|ui| {
                             save_clicked = ui.button("Save (Ctrl+S)").clicked();
-                            ui.label(if *unsaved { "unsaved changes" } else { "saved" });
+                            match unsaved {
+                                0 => ui.label("saved"),
+                                n => ui.label(format!("{n} tiles unsaved")),
+                            };
                         });
                         if let Some(error) = &renderer.shader_error {
                             ui.colored_label(egui::Color32::LIGHT_RED, error);
@@ -254,7 +284,7 @@ impl State {
                     });
                 egui::Window::new("Editor")
                     .default_pos([10.0, 220.0])
-                    .show(ctx, |ui| ui_changed = editor.ui(ui, &mut renderer.tile));
+                    .show(ctx, |ui| ui_changed = editor.ui(ui, tiles));
             },
         );
 
@@ -292,9 +322,7 @@ impl ApplicationHandler for App {
 
         match event {
             WindowEvent::CloseRequested => {
-                if state.unsaved {
-                    state.save();
-                }
+                state.save();
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => state.resize(size),
@@ -305,13 +333,13 @@ impl ApplicationHandler for App {
                     if pressed && state.modifiers.control_key() {
                         // Ctrl+Z undo, Ctrl+Y redo. Ctrl+key is a shortcut, not movement.
                         let changed = match code {
-                            KeyCode::KeyZ => state.editor.undo(&mut state.renderer.tile),
-                            KeyCode::KeyY => state.editor.redo(&mut state.renderer.tile),
+                            KeyCode::KeyZ => state.editor.undo(&mut state.tiles),
+                            KeyCode::KeyY => state.editor.redo(&mut state.tiles),
                             KeyCode::KeyS => {
                                 state.save();
-                                Changed::default()
+                                Vec::new()
                             }
-                            _ => Changed::default(),
+                            _ => Vec::new(),
                         };
                         state.apply(&changed);
                     } else {

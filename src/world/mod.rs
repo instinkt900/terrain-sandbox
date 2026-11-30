@@ -1,7 +1,9 @@
 //! World layout and storage: tile coordinates, the world folder, tile files.
 
 pub mod consts;
+pub mod streaming;
 pub mod tile_file;
+pub mod tiles;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,6 +35,7 @@ pub struct WorldInfo {
 /// <dir>/world.ron
 /// <dir>/tiles/tile_<x>_<z>.bin
 /// ```
+#[derive(Clone)]
 pub struct World {
     pub dir: PathBuf,
     pub info: WorldInfo,

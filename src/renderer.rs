@@ -3,12 +3,16 @@
 use glam::Vec3;
 
 use crate::camera::Camera;
+use crate::editor::sculpt::VertexRect;
 use crate::editor::undo::Changed;
 use crate::globals::{Globals, GlobalsUniform};
 use crate::gpu::Gpu;
 use crate::math::Frustum;
 use crate::terrain::pass::TerrainPass;
 use crate::terrain::tile::TerrainTile;
+use crate::world::TileCoord;
+use crate::world::consts::TILE_CELLS;
+use crate::world::tiles::TileMap;
 
 /// Direction towards the sun: from the north-west (+z is south), 40° above the horizon.
 pub fn sun_direction() -> Vec3 {
@@ -33,11 +37,11 @@ pub const SKY_COLOR: wgpu::Color = wgpu::Color {
 pub struct RenderStats {
     pub chunks_drawn: usize,
     pub chunks_total: usize,
+    pub tiles: usize,
 }
 
 pub struct Renderer {
     pub globals: Globals,
-    pub tile: TerrainTile,
     terrain: TerrainPass,
     depth_view: wgpu::TextureView,
     size: (u32, u32),
@@ -53,13 +57,11 @@ impl Renderer {
         format: wgpu::TextureFormat,
         width: u32,
         height: u32,
-        tile: TerrainTile,
     ) -> anyhow::Result<Self> {
         let globals = Globals::new(&gpu.device);
-        let terrain = TerrainPass::new(gpu, format, &globals.layout, &tile)?;
+        let terrain = TerrainPass::new(gpu, format, &globals.layout)?;
         Ok(Self {
             globals,
-            tile,
             terrain,
             depth_view: gpu.create_depth_view(width, height),
             size: (width, height),
@@ -73,17 +75,116 @@ impl Renderer {
         self.depth_view = gpu.create_depth_view(width, height);
     }
 
+    /// Upload a newly loaded tile, and refresh its neighbours' edge chunks: their normals
+    /// on the shared edge can now use this tile's heights.
+    pub fn add_tile(&mut self, gpu: &Gpu, tiles: &TileMap, coord: TileCoord) {
+        self.terrain.add_tile(gpu, coord, tiles);
+        let last = TILE_CELLS;
+        let edges = [
+            (
+                (-1, 0),
+                VertexRect {
+                    x0: last - 1,
+                    z0: 0,
+                    x1: last,
+                    z1: last,
+                },
+            ),
+            (
+                (1, 0),
+                VertexRect {
+                    x0: 0,
+                    z0: 0,
+                    x1: 1,
+                    z1: last,
+                },
+            ),
+            (
+                (0, -1),
+                VertexRect {
+                    x0: 0,
+                    z0: last - 1,
+                    x1: last,
+                    z1: last,
+                },
+            ),
+            (
+                (0, 1),
+                VertexRect {
+                    x0: 0,
+                    z0: 0,
+                    x1: last,
+                    z1: 1,
+                },
+            ),
+        ];
+        for ((dx, dz), rect) in edges {
+            self.update_heights(gpu, tiles, coord.offset(dx, dz), rect);
+        }
+        // Hand the queued uploads to the GPU now. wgpu collects `write_buffer` and `write_texture`
+        // calls until the next submit, and each new write gets slower while the list is long.
+        // Loading many tiles before one submit (as screenshots do) would take minutes.
+        gpu.queue.submit([]);
+    }
+
+    pub fn remove_tile(&mut self, coord: TileCoord) {
+        self.terrain.remove_tile(coord);
+    }
+
     /// Send edits to the GPU: rebuild every chunk that uses changed heights,
     /// and upload the layers of every repainted chunk.
-    pub fn apply_changes(&mut self, gpu: &Gpu, changed: &Changed) {
-        if let Some(rect) = changed.heights {
-            for (cx, cz) in rect.touched_chunks() {
-                self.terrain.update_chunk(&gpu.queue, &self.tile, cx, cz);
+    pub fn apply_changes(&mut self, gpu: &Gpu, tiles: &TileMap, changes: &[(TileCoord, Changed)]) {
+        for (coord, changed) in changes {
+            if let Some(rect) = changed.heights {
+                self.update_heights(gpu, tiles, *coord, rect);
+                // Heights on or next to a tile edge change the neighbour's normals too.
+                let last = TILE_CELLS;
+                if rect.x0 <= 1 {
+                    let edge = VertexRect {
+                        x0: last - 1,
+                        x1: last,
+                        ..rect
+                    };
+                    self.update_heights(gpu, tiles, coord.offset(-1, 0), edge);
+                }
+                if rect.x1 >= last - 1 {
+                    let edge = VertexRect {
+                        x0: 0,
+                        x1: 1,
+                        ..rect
+                    };
+                    self.update_heights(gpu, tiles, coord.offset(1, 0), edge);
+                }
+                if rect.z0 <= 1 {
+                    let edge = VertexRect {
+                        z0: last - 1,
+                        z1: last,
+                        ..rect
+                    };
+                    self.update_heights(gpu, tiles, coord.offset(0, -1), edge);
+                }
+                if rect.z1 >= last - 1 {
+                    let edge = VertexRect {
+                        z0: 0,
+                        z1: 1,
+                        ..rect
+                    };
+                    self.update_heights(gpu, tiles, coord.offset(0, 1), edge);
+                }
+            }
+            if let Some(tile) = tiles.get(*coord) {
+                for &(cx, cz) in &changed.layers {
+                    let layers = &tile.layers[TerrainTile::chunk_index(cx, cz)];
+                    self.terrain
+                        .upload_layers(&gpu.queue, *coord, cx, cz, layers);
+                }
             }
         }
-        for &(cx, cz) in &changed.layers {
-            let layers = &self.tile.layers[TerrainTile::chunk_index(cx, cz)];
-            self.terrain.upload_layers(&gpu.queue, cx, cz, layers);
+    }
+
+    fn update_heights(&mut self, gpu: &Gpu, tiles: &TileMap, coord: TileCoord, rect: VertexRect) {
+        for (cx, cz) in rect.touched_chunks() {
+            self.terrain.update_chunk(&gpu.queue, tiles, coord, cx, cz);
         }
     }
 
@@ -112,13 +213,15 @@ impl Renderer {
         camera: &Camera,
     ) -> RenderStats {
         let aspect = self.size.0 as f32 / self.size.1 as f32;
-        let view_proj = camera.view_projection(aspect);
-        let frustum = Frustum::from_view_proj(view_proj);
+        // Culling works in world space; the shaders work relative to the camera.
+        let frustum = Frustum::from_view_proj(camera.view_projection(aspect));
+        let view_proj = camera.view_projection_relative(aspect);
         let mut uniform = GlobalsUniform::new(view_proj, camera.position, sun_direction());
         if let Some((center, radius)) = self.brush_ring {
             uniform.brush = [center.x, center.z, radius, 1.0];
         }
         self.globals.update(&gpu.queue, &uniform);
+        self.terrain.prepare(&gpu.queue, camera.position);
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene"),
@@ -142,10 +245,11 @@ impl Renderer {
             ..Default::default()
         });
         pass.set_bind_group(0, &self.globals.bind_group, &[]);
-        let chunks_drawn = self.terrain.draw(&mut pass, &frustum);
+        let (chunks_drawn, chunks_total) = self.terrain.draw(&mut pass, &frustum);
         RenderStats {
             chunks_drawn,
-            chunks_total: self.terrain.chunk_count(),
+            chunks_total,
+            tiles: self.terrain.tile_count(),
         }
     }
 }
@@ -153,14 +257,16 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::TileCoord;
 
     #[test]
     fn culling_draws_some_chunks_but_not_all() {
         let gpu = pollster::block_on(Gpu::headless()).unwrap();
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-        let tile = TerrainTile::generate(1, TileCoord { x: 0, z: 0 });
-        let renderer = Renderer::new(&gpu, format, 64, 64, tile).unwrap();
+        let coord = TileCoord { x: 0, z: 0 };
+        let mut tiles = TileMap::default();
+        tiles.insert(coord, TerrainTile::generate(1, coord));
+        let mut renderer = Renderer::new(&gpu, format, 64, 64).unwrap();
+        renderer.add_tile(&gpu, &tiles, coord);
         let target = gpu.create_target(64, 64, format);
         let view = target.create_view(&Default::default());
 

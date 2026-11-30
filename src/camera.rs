@@ -59,6 +59,13 @@ impl Camera {
         self.projection(aspect) * self.view()
     }
 
+    /// Like `view_projection`, but for positions relative to the camera (position - camera):
+    /// the view matrix has rotation only. Shaders get this one; see chapter 11.
+    pub fn view_projection_relative(&self, aspect: f32) -> Mat4 {
+        let rotation = glam::camera::rh::view::look_to_mat4(Vec3::ZERO, self.forward(), Vec3::Y);
+        self.projection(aspect) * rotation
+    }
+
     /// The ray through a pixel. `cursor` is in pixels from the top-left corner.
     pub fn screen_ray(&self, cursor: Vec2, screen: Vec2) -> Ray {
         // Pixel to normalised device coordinates: x and y in -1..1, y up.
@@ -196,6 +203,21 @@ mod tests {
         let far = depth(-1000.0);
         assert!(near > far, "near {near} should be > far {far}");
         assert!(far > 0.0 && near <= 1.0);
+    }
+
+    #[test]
+    fn relative_matrix_matches_the_world_matrix() {
+        let cam = Camera {
+            position: Vec3::new(5000.0, 80.0, -3000.0),
+            yaw: 1.0,
+            pitch: -0.3,
+            ..Default::default()
+        };
+        let world_point = Vec3::new(5010.0, 70.0, -3020.0);
+        let a = cam.view_projection(1.5) * world_point.extend(1.0);
+        let b = cam.view_projection_relative(1.5) * (world_point - cam.position).extend(1.0);
+        let (a, b) = (a.truncate() / a.w, b.truncate() / b.w);
+        assert!((a - b).length() < 1e-3, "{a} vs {b}");
     }
 
     #[test]

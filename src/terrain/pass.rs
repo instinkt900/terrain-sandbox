@@ -1,5 +1,8 @@
 //! Draws terrain tiles, one draw call per visible chunk.
 
+use std::collections::HashMap;
+
+use glam::Vec3;
 use wgpu::util::DeviceExt;
 
 use super::layers::ChunkLayers;
@@ -9,17 +12,42 @@ use super::tile::TerrainTile;
 use crate::gpu::{DEPTH_FORMAT, Gpu};
 use crate::math::{Aabb, Frustum};
 use crate::shader;
-use crate::world::consts::{CHUNK_VERTS, CHUNKS_PER_TILE, WEIGHT_RES};
+use crate::world::TileCoord;
+use crate::world::consts::{CHUNK_VERTS, CHUNKS_PER_TILE, VERTEX_SPACING, WEIGHT_RES};
+use crate::world::tiles::TileMap;
+
+const SHADER: &str = "terrain.wgsl";
 
 /// The weight maps of all chunks in a tile, side by side in one texture.
 const ATLAS_SIZE: u32 = (CHUNKS_PER_TILE * WEIGHT_RES) as u32;
 
-const SHADER: &str = "terrain.wgsl";
+/// Per-tile values for the shader. Must match `struct Tile` in terrain.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct TileUniform {
+    /// xyz = tile corner minus camera position: where the tile is, relative to the camera.
+    offset: [f32; 4],
+    /// xz = tile corner in world space.
+    origin: [f32; 4],
+}
 
 /// The GPU side of one chunk.
 struct ChunkMesh {
     vertex_buffer: wgpu::Buffer,
+    /// In tile space.
     bounds: Aabb,
+}
+
+/// The GPU side of one tile.
+struct TileGpu {
+    /// World position of the tile's corner.
+    origin: Vec3,
+    chunks: Vec<ChunkMesh>,
+    /// Bind group 1: ground textures, weight atlas, chunk layer ids, tile uniform.
+    material: wgpu::BindGroup,
+    weight_atlas: wgpu::Texture,
+    chunk_layer_buffer: wgpu::Buffer,
+    tile_buffer: wgpu::Buffer,
 }
 
 pub struct TerrainPass {
@@ -29,11 +57,11 @@ pub struct TerrainPass {
     /// Every chunk has the same grid, so all chunks share one index buffer.
     index_buffer: wgpu::Buffer,
     index_count: u32,
-    chunks: Vec<ChunkMesh>,
-    /// Bind group 1: ground textures, weight atlas, chunk layer ids.
-    material: wgpu::BindGroup,
-    weight_atlas: wgpu::Texture,
-    chunk_layer_buffer: wgpu::Buffer,
+    material_layout: wgpu::BindGroupLayout,
+    ground_view: wgpu::TextureView,
+    ground_sampler: wgpu::Sampler,
+    weight_sampler: wgpu::Sampler,
+    tiles: HashMap<TileCoord, TileGpu>,
 }
 
 impl TerrainPass {
@@ -41,7 +69,6 @@ impl TerrainPass {
         gpu: &Gpu,
         target_format: wgpu::TextureFormat,
         globals_layout: &wgpu::BindGroupLayout,
-        tile: &TerrainTile,
     ) -> anyhow::Result<Self> {
         let device = &gpu.device;
         let material_layout = Self::material_layout(device);
@@ -60,11 +87,90 @@ impl TerrainPass {
             usage: wgpu::BufferUsages::INDEX,
         });
 
+        // Ground textures repeat, use mipmaps, and stay sharp at grazing angles (anisotropic).
+        let ground_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ground sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
+        // Weights blend smoothly between texels and never wrap.
+        let weight_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("weight sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        Ok(Self {
+            pipeline,
+            pipeline_layout,
+            target_format,
+            index_buffer,
+            index_count: indices.len() as u32,
+            material_layout,
+            ground_view: textures::create_ground_array(gpu),
+            ground_sampler,
+            weight_sampler,
+            tiles: HashMap::new(),
+        })
+    }
+
+    fn material_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+        let texture = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let sampler = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let uniform = |binding, visibility| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("terrain material layout"),
+            entries: &[
+                texture(0, wgpu::TextureViewDimension::D2Array),
+                sampler(1),
+                texture(2, wgpu::TextureViewDimension::D2),
+                sampler(3),
+                uniform(4, wgpu::ShaderStages::FRAGMENT),
+                uniform(5, wgpu::ShaderStages::VERTEX_FRAGMENT),
+            ],
+        })
+    }
+
+    /// Make the GPU side of a tile that is in `tiles`. Replaces it if it exists.
+    pub fn add_tile(&mut self, gpu: &Gpu, coord: TileCoord, tiles: &TileMap) {
+        let device = &gpu.device;
+        let tile = tiles.get(coord).expect("add_tile: tile is not loaded");
+
         let mut chunks = Vec::with_capacity(CHUNKS_PER_TILE * CHUNKS_PER_TILE);
         for cz in 0..CHUNKS_PER_TILE {
             for cx in 0..CHUNKS_PER_TILE {
                 let (x0, z0) = TerrainTile::chunk_origin(cx, cz);
-                let vertices = mesh::chunk_vertices(&tile.heights, x0, z0);
+                let height = |x, z| tiles.vertex_height(coord, x, z);
+                let vertices = mesh::chunk_vertices(height, VERTEX_SPACING, x0, z0);
                 let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("chunk vertices"),
                     contents: bytemuck::cast_slice(&vertices),
@@ -77,7 +183,6 @@ impl TerrainPass {
             }
         }
 
-        let ground_view = textures::create_ground_array(gpu);
         let weight_atlas = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("weight atlas"),
             size: wgpu::Extent3d {
@@ -100,157 +205,104 @@ impl TerrainPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let material = Self::material_bind_group(
-            device,
-            &material_layout,
-            &ground_view,
-            &weight_atlas.create_view(&Default::default()),
-            &chunk_layer_buffer,
-        );
+        let tile_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tile uniform"),
+            size: std::mem::size_of::<TileUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let atlas_view = weight_atlas.create_view(&Default::default());
+        let material = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain material"),
+            layout: &self.material_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.ground_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.ground_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.weight_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: chunk_layer_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: tile_buffer.as_entire_binding(),
+                },
+            ],
+        });
 
-        let terrain = Self {
-            pipeline,
-            pipeline_layout,
-            target_format,
-            index_buffer,
-            index_count: indices.len() as u32,
+        let (ox, oz) = coord.origin();
+        let gpu_tile = TileGpu {
+            origin: Vec3::new(ox, 0.0, oz),
             chunks,
             material,
             weight_atlas,
             chunk_layer_buffer,
+            tile_buffer,
         };
-        for cz in 0..CHUNKS_PER_TILE {
-            for cx in 0..CHUNKS_PER_TILE {
-                terrain.upload_layers(
-                    &gpu.queue,
-                    cx,
-                    cz,
-                    &tile.layers[TerrainTile::chunk_index(cx, cz)],
-                );
-            }
-        }
-        Ok(terrain)
+        gpu_tile.upload_all_layers(&gpu.queue, tile);
+        self.tiles.insert(coord, gpu_tile);
     }
 
-    fn material_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-        let texture = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let sampler = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-            count: None,
-        };
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("terrain material layout"),
-            entries: &[
-                texture(0, wgpu::TextureViewDimension::D2Array),
-                sampler(1),
-                texture(2, wgpu::TextureViewDimension::D2),
-                sampler(3),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        })
+    pub fn remove_tile(&mut self, coord: TileCoord) {
+        self.tiles.remove(&coord);
     }
 
-    fn material_bind_group(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        ground: &wgpu::TextureView,
-        weights: &wgpu::TextureView,
-        chunk_layers: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
-        // Ground textures repeat, use mipmaps, and stay sharp at grazing angles (anisotropic).
-        let ground_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("ground sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 8,
-            ..Default::default()
-        });
-        // Weights blend smoothly between texels and never wrap.
-        let weight_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("weight sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain material"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(ground),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&ground_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(weights),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&weight_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: chunk_layers.as_entire_binding(),
-                },
-            ],
-        })
+    /// Rebuild one chunk's vertices and bounds, after heights changed.
+    pub fn update_chunk(
+        &mut self,
+        queue: &wgpu::Queue,
+        tiles: &TileMap,
+        coord: TileCoord,
+        cx: usize,
+        cz: usize,
+    ) {
+        let (Some(gpu_tile), Some(tile)) = (self.tiles.get_mut(&coord), tiles.get(coord)) else {
+            return;
+        };
+        let (x0, z0) = TerrainTile::chunk_origin(cx, cz);
+        let height = |x, z| tiles.vertex_height(coord, x, z);
+        let vertices = mesh::chunk_vertices(height, VERTEX_SPACING, x0, z0);
+        let chunk = &mut gpu_tile.chunks[TerrainTile::chunk_index(cx, cz)];
+        queue.write_buffer(&chunk.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+        chunk.bounds = tile.chunk_bounds(cx, cz);
     }
 
     /// Send one chunk's layer ids and weight map to the GPU.
-    pub fn upload_layers(&self, queue: &wgpu::Queue, cx: usize, cz: usize, layers: &ChunkLayers) {
-        let ids = layers.ids.map(|id| id as u32);
-        let offset = (TerrainTile::chunk_index(cx, cz) * 16) as u64;
-        queue.write_buffer(&self.chunk_layer_buffer, offset, bytemuck::bytes_of(&ids));
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.weight_atlas,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: (cx * WEIGHT_RES) as u32,
-                    y: (cz * WEIGHT_RES) as u32,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&layers.weights),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * WEIGHT_RES as u32),
-                rows_per_image: Some(WEIGHT_RES as u32),
-            },
-            wgpu::Extent3d {
-                width: WEIGHT_RES as u32,
-                height: WEIGHT_RES as u32,
-                depth_or_array_layers: 1,
-            },
-        );
+    pub fn upload_layers(
+        &self,
+        queue: &wgpu::Queue,
+        coord: TileCoord,
+        cx: usize,
+        cz: usize,
+        layers: &ChunkLayers,
+    ) {
+        if let Some(gpu_tile) = self.tiles.get(&coord) {
+            gpu_tile.upload_layers(queue, cx, cz, layers);
+        }
+    }
+
+    /// Write each tile's position relative to the camera. Call once per frame, before `draw`.
+    pub fn prepare(&self, queue: &wgpu::Queue, camera_pos: Vec3) {
+        for tile in self.tiles.values() {
+            let uniform = TileUniform {
+                offset: (tile.origin - camera_pos).extend(0.0).to_array(),
+                origin: tile.origin.extend(0.0).to_array(),
+            };
+            queue.write_buffer(&tile.tile_buffer, 0, bytemuck::bytes_of(&uniform));
+        }
     }
 
     fn build_pipeline(
@@ -302,37 +354,99 @@ impl TerrainPass {
         Ok(())
     }
 
-    /// Rebuild one chunk's vertices and bounds from the tile, after the heights changed.
-    pub fn update_chunk(&mut self, queue: &wgpu::Queue, tile: &TerrainTile, cx: usize, cz: usize) {
-        let (x0, z0) = TerrainTile::chunk_origin(cx, cz);
-        let vertices = mesh::chunk_vertices(&tile.heights, x0, z0);
-        let chunk = &mut self.chunks[TerrainTile::chunk_index(cx, cz)];
-        queue.write_buffer(&chunk.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
-        chunk.bounds = tile.chunk_bounds(cx, cz);
+    pub fn tile_count(&self) -> usize {
+        self.tiles.len()
     }
 
-    pub fn chunk_count(&self) -> usize {
-        self.chunks.len()
-    }
-
-    /// Draw the chunks inside the frustum. Returns how many were drawn.
+    /// Draw the chunks inside the frustum (world space). Returns (chunks drawn, chunks loaded).
     /// Expects bind group 0 (globals) to be set already.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, frustum: &Frustum) -> usize {
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, frustum: &Frustum) -> (usize, usize) {
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(1, &self.material, &[]);
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        let mut drawn = 0;
-        for (index, chunk) in self.chunks.iter().enumerate() {
-            if !frustum.intersects(&chunk.bounds) {
-                continue;
+        let (mut drawn, mut total) = (0, 0);
+        for tile in self.tiles.values() {
+            pass.set_bind_group(1, &tile.material, &[]);
+            for (index, chunk) in tile.chunks.iter().enumerate() {
+                total += 1;
+                let world_bounds = Aabb::new(
+                    chunk.bounds.min + tile.origin,
+                    chunk.bounds.max + tile.origin,
+                );
+                if !frustum.intersects(&world_bounds) {
+                    continue;
+                }
+                pass.set_vertex_buffer(0, chunk.vertex_buffer.slice(..));
+                // One instance, numbered with the chunk index: the shader reads it as
+                // @builtin(instance_index) to find the chunk's layers.
+                let i = index as u32;
+                pass.draw_indexed(0..self.index_count, 0, i..i + 1);
+                drawn += 1;
             }
-            pass.set_vertex_buffer(0, chunk.vertex_buffer.slice(..));
-            // One instance, numbered with the chunk index: the shader reads it as
-            // @builtin(instance_index) to find the chunk's layers.
-            let i = index as u32;
-            pass.draw_indexed(0..self.index_count, 0, i..i + 1);
-            drawn += 1;
         }
-        drawn
+        (drawn, total)
+    }
+}
+
+impl TileGpu {
+    /// Upload every chunk's layers in two writes: one for the ids, one for the whole atlas.
+    /// (256 small `write_texture` calls per tile are much slower than one big one.)
+    fn upload_all_layers(&self, queue: &wgpu::Queue, tile: &TerrainTile) {
+        let ids: Vec<[u32; 4]> = tile
+            .layers
+            .iter()
+            .map(|l| l.ids.map(|id| id as u32))
+            .collect();
+        queue.write_buffer(&self.chunk_layer_buffer, 0, bytemuck::cast_slice(&ids));
+
+        // Lay the 64×64 weight maps side by side, as they sit in the atlas.
+        let atlas = ATLAS_SIZE as usize;
+        let mut texels = vec![[0u8; 4]; atlas * atlas];
+        for (index, layers) in tile.layers.iter().enumerate() {
+            let (cx, cz) = TerrainTile::chunk_coords(index);
+            for row in 0..WEIGHT_RES {
+                let src = &layers.weights[row * WEIGHT_RES..(row + 1) * WEIGHT_RES];
+                let start = (cz * WEIGHT_RES + row) * atlas + cx * WEIGHT_RES;
+                texels[start..start + WEIGHT_RES].copy_from_slice(src);
+            }
+        }
+        queue.write_texture(
+            self.weight_atlas.as_image_copy(),
+            bytemuck::cast_slice(&texels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * ATLAS_SIZE),
+                rows_per_image: Some(ATLAS_SIZE),
+            },
+            self.weight_atlas.size(),
+        );
+    }
+
+    fn upload_layers(&self, queue: &wgpu::Queue, cx: usize, cz: usize, layers: &ChunkLayers) {
+        let ids = layers.ids.map(|id| id as u32);
+        let offset = (TerrainTile::chunk_index(cx, cz) * 16) as u64;
+        queue.write_buffer(&self.chunk_layer_buffer, offset, bytemuck::bytes_of(&ids));
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.weight_atlas,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: (cx * WEIGHT_RES) as u32,
+                    y: (cz * WEIGHT_RES) as u32,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&layers.weights),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * WEIGHT_RES as u32),
+                rows_per_image: Some(WEIGHT_RES as u32),
+            },
+            wgpu::Extent3d {
+                width: WEIGHT_RES as u32,
+                height: WEIGHT_RES as u32,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 }

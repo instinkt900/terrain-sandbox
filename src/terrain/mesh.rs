@@ -1,6 +1,7 @@
 //! Turn a heightmap into triangles.
 
-use super::heightmap::Heightmap;
+use glam::Vec3;
+
 use crate::world::consts::CHUNK_VERTS;
 
 #[repr(C)]
@@ -24,23 +25,32 @@ impl TerrainVertex {
 }
 
 /// The vertices of one chunk: `CHUNK_VERTS × CHUNK_VERTS`, starting at height vertex
-/// (`x0`, `z0`), in tile space (metres from the tile corner).
-pub fn chunk_vertices(map: &Heightmap, x0: usize, z0: usize) -> Vec<TerrainVertex> {
+/// (`x0`, `z0`), in tile space (metres from the tile corner). `height(x, z)` gives the height of
+/// any vertex, including one step outside the tile, so normals on tile edges can use the neighbour.
+pub fn chunk_vertices(
+    height: impl Fn(isize, isize) -> f32,
+    spacing: f32,
+    x0: usize,
+    z0: usize,
+) -> Vec<TerrainVertex> {
     let mut out = Vec::with_capacity(CHUNK_VERTS * CHUNK_VERTS);
     for z in z0..z0 + CHUNK_VERTS {
         for x in x0..x0 + CHUNK_VERTS {
             let (xi, zi) = (x as isize, z as isize);
             out.push(TerrainVertex {
-                position: [
-                    x as f32 * map.spacing,
-                    map.get(xi, zi),
-                    z as f32 * map.spacing,
-                ],
-                normal: map.normal(xi, zi).to_array(),
+                position: [x as f32 * spacing, height(xi, zi), z as f32 * spacing],
+                normal: normal(&height, spacing, xi, zi).to_array(),
             });
         }
     }
     out
+}
+
+/// Surface normal at a vertex, from its four neighbours (central differences).
+pub fn normal(height: &impl Fn(isize, isize) -> f32, spacing: f32, x: isize, z: isize) -> Vec3 {
+    let dx = height(x + 1, z) - height(x - 1, z);
+    let dz = height(x, z + 1) - height(x, z - 1);
+    Vec3::new(-dx, 2.0 * spacing, -dz).normalize()
 }
 
 /// Indices for a grid of `n × n` vertices: two triangles per cell,
@@ -60,7 +70,7 @@ pub fn grid_indices(n: u32) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::Vec3;
+    use crate::terrain::heightmap::Heightmap;
 
     #[test]
     fn index_count() {
@@ -71,7 +81,7 @@ mod tests {
     #[test]
     fn triangles_face_up() {
         let map = Heightmap::flat(CHUNK_VERTS, 2.0);
-        let verts = chunk_vertices(&map, 0, 0);
+        let verts = chunk_vertices(|x, z| map.get(x, z), map.spacing, 0, 0);
         for tri in grid_indices(CHUNK_VERTS as u32).chunks(3) {
             let [a, b, c] =
                 [tri[0], tri[1], tri[2]].map(|i| Vec3::from(verts[i as usize].position));
@@ -83,7 +93,7 @@ mod tests {
     #[test]
     fn chunk_vertices_sit_on_the_grid() {
         let map = Heightmap::from_fn(40, 2.0, |x, z| x + z);
-        let verts = chunk_vertices(&map, 16, 0);
+        let verts = chunk_vertices(|x, z| map.get(x, z), map.spacing, 16, 0);
         assert_eq!(verts.len(), CHUNK_VERTS * CHUNK_VERTS);
         // First vertex is height vertex (16, 0); the second row starts at (16, 1).
         assert_eq!(verts[0].position, [32.0, 32.0, 0.0]);

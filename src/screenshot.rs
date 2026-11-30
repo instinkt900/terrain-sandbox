@@ -7,7 +7,9 @@ use anyhow::Context;
 use crate::camera::Camera;
 use crate::gpu::Gpu;
 use crate::renderer::Renderer;
-use crate::world::{TileCoord, World};
+use crate::world::World;
+use crate::world::streaming::wanted_tiles;
+use crate::world::tiles::TileMap;
 
 /// sRGB, like the window surface, so the PNG looks the same as the screen.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -35,8 +37,15 @@ pub fn save(
     height: u32,
 ) -> anyhow::Result<()> {
     let gpu = pollster::block_on(Gpu::headless())?;
-    let tile = world.load_tile(TileCoord { x: 0, z: 0 })?;
-    let renderer = Renderer::new(&gpu, FORMAT, width, height, tile)?;
+    let mut renderer = Renderer::new(&gpu, FORMAT, width, height)?;
+    // Load the tiles around the camera right away: no streaming for a single frame.
+    let mut tiles = TileMap::default();
+    for coord in wanted_tiles(camera.position, 2) {
+        tiles.insert(coord, world.load_tile(coord)?);
+    }
+    for coord in wanted_tiles(camera.position, 2) {
+        renderer.add_tile(&gpu, &tiles, coord);
+    }
     let pixels = render_to_pixels(&gpu, &renderer, camera, width, height);
     image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)
         .with_context(|| format!("writing {}", path.display()))?;
@@ -53,8 +62,11 @@ mod tests {
     fn default_view_has_sky_above_and_scene_below() {
         let gpu = pollster::block_on(Gpu::headless()).unwrap();
         let (w, h) = (64, 64);
-        let tile = crate::terrain::tile::TerrainTile::generate(1, TileCoord { x: 0, z: 0 });
-        let renderer = Renderer::new(&gpu, FORMAT, w, h, tile).unwrap();
+        let coord = crate::world::TileCoord { x: 0, z: 0 };
+        let mut tiles = TileMap::default();
+        tiles.insert(coord, crate::terrain::tile::TerrainTile::generate(1, coord));
+        let mut renderer = Renderer::new(&gpu, FORMAT, w, h).unwrap();
+        renderer.add_tile(&gpu, &tiles, coord);
         // Above the middle of the terrain, looking a little down.
         let camera = Camera {
             position: glam::Vec3::new(128.0, 60.0, 128.0),

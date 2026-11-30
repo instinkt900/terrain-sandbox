@@ -1,4 +1,5 @@
 struct Globals {
+    // Camera-relative: transforms (world position - camera position) to clip space.
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
     // xyz = direction *towards* the sun, normalised.
@@ -16,6 +17,14 @@ struct Globals {
 // Ground texture ids of each chunk's four layers.
 @group(1) @binding(4) var<uniform> chunk_layers: array<vec4<u32>, 256>;
 
+struct Tile {
+    // xyz = tile corner minus camera position.
+    offset: vec4<f32>,
+    // xz = tile corner in world space.
+    origin: vec4<f32>,
+};
+@group(1) @binding(5) var<uniform> tile: Tile;
+
 const CHUNKS_PER_TILE: u32 = 16u;
 const CHUNK_SIZE: f32 = 16.0;
 const WEIGHT_RES: f32 = 64.0;
@@ -29,7 +38,8 @@ struct VertexIn {
 
 struct VertexOut {
     @builtin(position) clip_position: vec4<f32>,
-    @location(0) world_pos: vec3<f32>,
+    // Position inside the tile (metres from its corner).
+    @location(0) local_pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
     // The same for every vertex of a draw, so do not interpolate it.
     @location(2) @interpolate(flat) chunk: u32,
@@ -38,8 +48,10 @@ struct VertexOut {
 @vertex
 fn vs_main(in: VertexIn, @builtin(instance_index) chunk: u32) -> VertexOut {
     var out: VertexOut;
-    out.clip_position = globals.view_proj * vec4<f32>(in.position, 1.0);
-    out.world_pos = in.position;
+    // Relative to the camera: small numbers, so no float jitter far from the world origin.
+    let relative = in.position + tile.offset.xyz;
+    out.clip_position = globals.view_proj * vec4<f32>(relative, 1.0);
+    out.local_pos = in.position;
     out.normal = in.normal;
     out.chunk = chunk;
     return out;
@@ -61,11 +73,13 @@ fn weight_uv(chunk: u32, pos: vec2<f32>) -> vec2<f32> {
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal); // interpolation shortens normals
 
-    var w = textureSample(weight_atlas, weight_sampler, weight_uv(in.chunk, in.world_pos.xz));
+    var w = textureSample(weight_atlas, weight_sampler, weight_uv(in.chunk, in.local_pos.xz));
     w = w / max(dot(w, vec4<f32>(1.0)), 0.0001);
     let ids = chunk_layers[in.chunk];
 
-    let uv = in.world_pos.xz / TEXTURE_SCALE;
+    // A tile is 256 m and a texture repeats every 4 m, so tile space gives the same pattern
+    // as world space, with smaller numbers.
+    let uv = in.local_pos.xz / TEXTURE_SCALE;
     let albedo = textureSample(ground_textures, ground_sampler, uv, ids.x).rgb * w.x
         + textureSample(ground_textures, ground_sampler, uv, ids.y).rgb * w.y
         + textureSample(ground_textures, ground_sampler, uv, ids.z).rgb * w.z
@@ -75,7 +89,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let sun = max(dot(n, globals.sun_dir.xyz), 0.0) * vec3<f32>(1.0, 0.95, 0.85);
     let ambient = mix(vec3<f32>(0.10, 0.09, 0.08), vec3<f32>(0.25, 0.30, 0.40), n.y * 0.5 + 0.5);
     let lit = albedo * (sun + ambient);
-    return vec4<f32>(mix(lit, vec3<f32>(1.0, 0.85, 0.2), brush_ring(in.world_pos.xz)), 1.0);
+    let world_xz = tile.origin.xz + in.local_pos.xz;
+    return vec4<f32>(mix(lit, vec3<f32>(1.0, 0.85, 0.2), brush_ring(world_xz)), 1.0);
 }
 
 // 1 on the brush ring's line, 0 elsewhere. The line is about 2 pixels wide at any distance.
