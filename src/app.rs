@@ -10,13 +10,15 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 
 use crate::camera::{Camera, CameraController};
+use crate::debug_draw::DebugBox;
 use crate::editor::Editor;
 use crate::editor::pick::pick_terrain;
 use crate::editor::undo::Changed;
 use crate::gpu::Gpu;
+use crate::physics::{Character, Physics};
 use crate::renderer::{RenderStats, Renderer};
 use crate::shader::ShaderWatcher;
 use crate::ui::{FrameStats, Overlay};
@@ -65,6 +67,9 @@ struct State {
     streamer: Streamer,
     /// Load tiles up to this many tiles away from the camera.
     load_radius: i32,
+    physics: Physics,
+    /// `Some` in walk mode: the character the camera follows.
+    walker: Option<Character>,
     last_frame: Instant,
 }
 
@@ -111,6 +116,8 @@ impl State {
             world,
             tiles: TileMap::default(),
             load_radius: 2,
+            physics: Physics::default(),
+            walker: None,
             last_frame: Instant::now(),
         })
     }
@@ -129,9 +136,66 @@ impl State {
         self.tiles.tiles.values().filter(|t| t.unsaved).count()
     }
 
-    /// Upload edits to the GPU.
+    /// Upload edits to the GPU, and give changed ground to the physics.
     fn apply(&mut self, changes: &[(TileCoord, Changed)]) {
         self.renderer.apply_changes(&self.gpu, &self.tiles, changes);
+        for (coord, changed) in changes {
+            if changed.heights.is_some()
+                && let Some(tile) = self.tiles.get(*coord)
+            {
+                self.physics.set_tile(*coord, &tile.heights);
+            }
+        }
+    }
+
+    /// Switch between flying and walking. Walking starts on the ground under the camera.
+    fn toggle_walk(&mut self) {
+        if self.walker.take().is_some() {
+            return; // back to flying, from where the camera is now
+        }
+        let p = self.camera.position;
+        match self.tiles.height_at(p.x, p.z) {
+            Some(ground) => self.walker = Some(Character::standing_at(Vec3::new(p.x, ground, p.z))),
+            None => log::warn!("no ground loaded under the camera"),
+        }
+    }
+
+    /// Third person: walk the character, then put the camera behind it.
+    fn update_walker(&mut self, dt: f32) {
+        let Some(character) = self.walker.as_mut() else {
+            return;
+        };
+        let walk = self.controller.walk_velocity(&self.camera);
+        let jump = self.controller.is_down(KeyCode::Space);
+        self.physics.move_character(character, walk, jump, dt);
+
+        // The camera looks at the head from behind, and moves in if the ground is in the way.
+        let head = character.position + Vec3::Y * Character::EYE_HEIGHT;
+        let back = -self.camera.forward();
+        let wanted = 6.0;
+        let distance = match self.physics.cast_ray(head, back, wanted) {
+            Some(hit) => (hit - 0.3).max(0.5),
+            None => wanted,
+        };
+        self.camera.position = head + back * distance;
+
+        self.renderer.debug.boxes.push(DebugBox {
+            center: character.position,
+            half_size: Vec3::new(
+                Character::RADIUS,
+                Character::HALF_HEIGHT + Character::RADIUS,
+                Character::RADIUS,
+            ),
+            color: Vec3::new(0.8, 0.3, 0.2),
+        });
+        // A small box in front of the face, to show where the character faces.
+        let facing =
+            Vec3::new(self.camera.forward().x, 0.0, self.camera.forward().z).normalize_or_zero();
+        self.renderer.debug.boxes.push(DebugBox {
+            center: head + facing * Character::RADIUS,
+            half_size: Vec3::splat(0.08),
+            color: Vec3::new(1.0, 0.9, 0.3),
+        });
     }
 
     /// Load the tiles around the camera and unload the far ones.
@@ -142,6 +206,9 @@ impl State {
                 .update(self.camera.position, self.load_radius, 1, &mut self.tiles);
         for coord in events.loaded {
             self.renderer.add_tile(&self.gpu, &self.tiles, coord);
+            if let Some(tile) = self.tiles.get(coord) {
+                self.physics.set_tile(coord, &tile.heights);
+            }
         }
         for coord in events.unloaded {
             let edited = events
@@ -150,6 +217,7 @@ impl State {
                 .find(|(c, _)| *c == coord)
                 .map(|(_, h)| h);
             self.renderer.remove_tile(&self.gpu, coord, edited);
+            self.physics.remove_tile(coord);
         }
     }
 
@@ -170,13 +238,19 @@ impl State {
         self.stats.add(frame_time);
 
         let dt = frame_time.as_secs_f32().min(0.1); // clamp after a stall
-        self.controller.update(&mut self.camera, dt);
+        if self.walker.is_some() {
+            self.update_walker(dt);
+        } else {
+            self.controller.update(&mut self.camera, dt);
+        }
         self.stream_tiles();
 
         // Where is the mouse pointing on the terrain? Not while looking around or over a panel.
         let screen = Vec2::new(self.config.width as f32, self.config.height as f32);
+        let can_edit =
+            self.walker.is_none() && !self.controller.looking && !self.overlay.wants_pointer();
         let hit = match self.cursor {
-            Some(cursor) if !self.controller.looking && !self.overlay.wants_pointer() => {
+            Some(cursor) if can_edit => {
                 let ray = self.camera.screen_ray(cursor, screen);
                 pick_terrain(|x, z| self.tiles.height_at(x, z), &ray, 2000.0, 0.5)
             }
@@ -227,6 +301,8 @@ impl State {
             .render(&self.gpu, &mut encoder, &view, &self.camera);
 
         let unsaved = self.unsaved_count();
+        let walking = self.walker.map(|c| (c.position, c.grounded));
+        let mut toggle_walk = false;
         let loading = self.streamer.pending_count();
         // Split the borrows: the UI closure reads some fields while the overlay is borrowed mutably.
         let Self {
@@ -280,6 +356,22 @@ impl State {
                             render_stats.tiles
                         ));
                         ui.add(egui::Slider::new(load_radius, 1..=4).text("load radius (tiles)"));
+                        ui.horizontal(|ui| {
+                            let label = if walking.is_some() {
+                                "Fly (Tab)"
+                            } else {
+                                "Walk (Tab)"
+                            };
+                            toggle_walk = ui.button(label).clicked();
+                            if let Some((p, grounded)) = walking {
+                                let state = if grounded {
+                                    "on the ground"
+                                } else {
+                                    "in the air"
+                                };
+                                ui.label(format!("{:.1}, {:.1}, {:.1} {state}", p.x, p.y, p.z));
+                            }
+                        });
                         ui.add(
                             egui::Slider::new(&mut controller.speed, 1.0..=200.0).text("speed m/s"),
                         );
@@ -303,6 +395,9 @@ impl State {
         self.apply(&ui_changed);
         if save_clicked {
             self.save();
+        }
+        if toggle_walk {
+            self.toggle_walk();
         }
 
         self.gpu.queue.submit([encoder.finish()]);
@@ -354,6 +449,8 @@ impl ApplicationHandler for App {
                             _ => Vec::new(),
                         };
                         state.apply(&changed);
+                    } else if pressed && code == KeyCode::Tab {
+                        state.toggle_walk();
                     } else {
                         state.controller.key(code, pressed);
                     }

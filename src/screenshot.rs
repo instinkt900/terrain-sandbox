@@ -16,7 +16,7 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 pub fn render_to_pixels(
     gpu: &Gpu,
-    renderer: &Renderer,
+    renderer: &mut Renderer,
     camera: &Camera,
     width: u32,
     height: u32,
@@ -46,7 +46,7 @@ pub fn save(
     for coord in wanted_tiles(camera.position, 2) {
         renderer.add_tile(&gpu, &tiles, coord);
     }
-    let pixels = render_to_pixels(&gpu, &renderer, camera, width, height);
+    let pixels = render_to_pixels(&gpu, &mut renderer, camera, width, height);
     image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)
         .with_context(|| format!("writing {}", path.display()))?;
     log::info!("saved {}", path.display());
@@ -74,7 +74,7 @@ mod tests {
             pitch: -10f32.to_radians(),
             ..Default::default()
         };
-        let pixels = render_to_pixels(&gpu, &renderer, &camera, w, h);
+        let pixels = render_to_pixels(&gpu, &mut renderer, &camera, w, h);
         let pixel = |x: u32, y: u32| &pixels[((y * w + x) * 4) as usize..][..3];
 
         // SKY_COLOR (linear 0.35, 0.55, 0.85) stored in an sRGB texture.

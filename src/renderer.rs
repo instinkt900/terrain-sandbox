@@ -3,6 +3,7 @@
 use glam::Vec3;
 
 use crate::camera::Camera;
+use crate::debug_draw::DebugDraw;
 use crate::editor::sculpt::VertexRect;
 use crate::editor::undo::Changed;
 use crate::globals::{Globals, GlobalsUniform};
@@ -52,6 +53,8 @@ pub struct Renderer {
     pub globals: Globals,
     terrain: TerrainPass,
     horizon: HorizonPass,
+    /// Boxes to draw this frame: push to `debug.boxes` before `render`.
+    pub debug: DebugDraw,
     depth_view: wgpu::TextureView,
     size: (u32, u32),
     /// The last shader error, for the overlay. `None` when all shaders are fine.
@@ -71,10 +74,12 @@ impl Renderer {
         let globals = Globals::new(&gpu.device);
         let terrain = TerrainPass::new(gpu, format, &globals.layout)?;
         let horizon = HorizonPass::new(gpu, format, &globals.layout, horizon_heights)?;
+        let debug = DebugDraw::new(&gpu.device, format, &globals.layout)?;
         Ok(Self {
             globals,
             terrain,
             horizon,
+            debug,
             depth_view: gpu.create_depth_view(width, height),
             size: (width, height),
             shader_error: None,
@@ -212,7 +217,8 @@ impl Renderer {
             let result = self
                 .terrain
                 .reload_shader(&gpu.device, name)
-                .and_then(|()| self.horizon.reload_shader(&gpu.device, name));
+                .and_then(|()| self.horizon.reload_shader(&gpu.device, name))
+                .and_then(|()| self.debug.reload_shader(&gpu.device, name));
             match result {
                 Ok(()) => {
                     log::info!("reloaded {name}");
@@ -228,7 +234,7 @@ impl Renderer {
 
     /// Record the commands to draw one frame into `target`.
     pub fn render(
-        &self,
+        &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
@@ -244,6 +250,7 @@ impl Renderer {
         }
         self.globals.update(&gpu.queue, &uniform);
         self.terrain.prepare(&gpu.queue, camera.position);
+        self.debug.upload(&gpu.queue, camera.position);
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene"),
@@ -268,7 +275,8 @@ impl Renderer {
         });
         pass.set_bind_group(0, &self.globals.bind_group, &[]);
         let terrain = self.terrain.draw(&mut pass, &frustum, camera.position);
-        // After the terrain: where the terrain is in front, the depth test skips the horizon.
+        self.debug.draw(&mut pass);
+        // Last: where anything is in front, the depth test skips the horizon.
         self.horizon.draw(&mut pass);
         RenderStats {
             terrain,

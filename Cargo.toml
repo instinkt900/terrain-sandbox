@@ -15,6 +15,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4.35"
 notify = "9"
 pollster = "1.0.3"
+rapier3d = "0.36"
 ron = "0.12.3"
 serde = { version = "1.0.229", features = ["derive"] }
 wgpu = "30.0.2"
