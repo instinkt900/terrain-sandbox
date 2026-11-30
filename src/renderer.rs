@@ -3,6 +3,7 @@
 use glam::Vec3;
 
 use crate::camera::Camera;
+use crate::editor::sculpt::VertexRect;
 use crate::globals::{Globals, GlobalsUniform};
 use crate::gpu::Gpu;
 use crate::math::Frustum;
@@ -42,6 +43,8 @@ pub struct Renderer {
     size: (u32, u32),
     /// The last shader error, for the overlay. `None` when all shaders are fine.
     pub shader_error: Option<String>,
+    /// Where to draw the editor's brush ring: centre and radius.
+    pub brush_ring: Option<(Vec3, f32)>,
 }
 
 impl Renderer {
@@ -61,12 +64,20 @@ impl Renderer {
             depth_view: gpu.create_depth_view(width, height),
             size: (width, height),
             shader_error: None,
+            brush_ring: None,
         })
     }
 
     pub fn resize(&mut self, gpu: &Gpu, width: u32, height: u32) {
         self.size = (width, height);
         self.depth_view = gpu.create_depth_view(width, height);
+    }
+
+    /// Send changed heights to the GPU: rebuild every chunk that uses the changed vertices.
+    pub fn update_terrain(&mut self, gpu: &Gpu, changed: VertexRect) {
+        for (cx, cz) in changed.touched_chunks() {
+            self.terrain.update_chunk(&gpu.queue, &self.tile, cx, cz);
+        }
     }
 
     /// Rebuild the pipelines that use the changed shader files.
@@ -96,7 +107,10 @@ impl Renderer {
         let aspect = self.size.0 as f32 / self.size.1 as f32;
         let view_proj = camera.view_projection(aspect);
         let frustum = Frustum::from_view_proj(view_proj);
-        let uniform = GlobalsUniform::new(view_proj, camera.position, sun_direction());
+        let mut uniform = GlobalsUniform::new(view_proj, camera.position, sun_direction());
+        if let Some((center, radius)) = self.brush_ring {
+            uniform.brush = [center.x, center.z, radius, 1.0];
+        }
         self.globals.update(&gpu.queue, &uniform);
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

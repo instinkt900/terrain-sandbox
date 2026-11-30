@@ -2,8 +2,10 @@
 
 use std::collections::HashSet;
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use winit::keyboard::KeyCode;
+
+use crate::math::Ray;
 
 /// Camera position and orientation. Y is up. Yaw 0 looks down -Z.
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +57,27 @@ impl Camera {
 
     pub fn view_projection(&self, aspect: f32) -> Mat4 {
         self.projection(aspect) * self.view()
+    }
+
+    /// The ray through a pixel. `cursor` is in pixels from the top-left corner.
+    pub fn screen_ray(&self, cursor: Vec2, screen: Vec2) -> Ray {
+        // Pixel to normalised device coordinates: x and y in -1..1, y up.
+        let ndc = Vec2::new(
+            cursor.x / screen.x * 2.0 - 1.0,
+            1.0 - cursor.y / screen.y * 2.0,
+        );
+        let inverse = self.view_projection(screen.x / screen.y).inverse();
+        // Reversed-Z: depth 1 is the near plane, and 0.5 is a bit further along the same ray.
+        let unproject = |z: f32| {
+            let p = inverse * Vec4::new(ndc.x, ndc.y, z, 1.0);
+            p.truncate() / p.w
+        };
+        let near = unproject(1.0);
+        let further = unproject(0.5);
+        Ray {
+            origin: near,
+            dir: (further - near).normalize(),
+        }
     }
 }
 
@@ -173,6 +196,43 @@ mod tests {
         let far = depth(-1000.0);
         assert!(near > far, "near {near} should be > far {far}");
         assert!(far > 0.0 && near <= 1.0);
+    }
+
+    #[test]
+    fn centre_pixel_ray_goes_forward() {
+        let cam = Camera {
+            position: Vec3::new(1.0, 2.0, 3.0),
+            yaw: 0.3,
+            pitch: -0.2,
+            ..Default::default()
+        };
+        let ray = cam.screen_ray(Vec2::new(400.0, 300.0), Vec2::new(800.0, 600.0));
+        assert!(
+            (ray.dir - cam.forward()).length() < 1e-3,
+            "{} vs {}",
+            ray.dir,
+            cam.forward()
+        );
+        assert!(
+            (ray.origin - cam.position).length() < 0.2,
+            "starts at the near plane"
+        );
+    }
+
+    #[test]
+    fn top_left_pixel_ray_goes_up_and_left() {
+        let cam = Camera {
+            position: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            ..Default::default()
+        };
+        let ray = cam.screen_ray(Vec2::ZERO, Vec2::new(800.0, 600.0));
+        assert!(
+            ray.dir.x < 0.0 && ray.dir.y > 0.0 && ray.dir.z < 0.0,
+            "{}",
+            ray.dir
+        );
     }
 
     #[test]

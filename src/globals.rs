@@ -12,6 +12,8 @@ pub struct GlobalsUniform {
     pub camera_pos: [f32; 4],
     /// xyz = direction towards the sun (normalised), w unused.
     pub sun_dir: [f32; 4],
+    /// Editor brush ring: [centre x, centre z, radius, 1 = shown / 0 = hidden].
+    pub brush: [f32; 4],
 }
 
 impl GlobalsUniform {
@@ -20,6 +22,7 @@ impl GlobalsUniform {
             view_proj: view_proj.to_cols_array_2d(),
             camera_pos: camera_pos.extend(1.0).to_array(),
             sun_dir: sun_dir.normalize().extend(0.0).to_array(),
+            brush: [0.0; 4],
         }
     }
 }

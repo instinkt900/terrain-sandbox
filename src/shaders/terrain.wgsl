@@ -3,6 +3,8 @@ struct Globals {
     camera_pos: vec4<f32>,
     // xyz = direction *towards* the sun, normalised.
     sun_dir: vec4<f32>,
+    // Editor brush ring: xy = centre (world x, z), z = radius, w = 1 when shown.
+    brush: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> globals: Globals;
 
@@ -72,5 +74,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Sun (Lambert) plus a sky/ground ambient term.
     let sun = max(dot(n, globals.sun_dir.xyz), 0.0) * vec3<f32>(1.0, 0.95, 0.85);
     let ambient = mix(vec3<f32>(0.10, 0.09, 0.08), vec3<f32>(0.25, 0.30, 0.40), n.y * 0.5 + 0.5);
-    return vec4<f32>(albedo * (sun + ambient), 1.0);
+    let lit = albedo * (sun + ambient);
+    return vec4<f32>(mix(lit, vec3<f32>(1.0, 0.85, 0.2), brush_ring(in.world_pos.xz)), 1.0);
+}
+
+// 1 on the brush ring's line, 0 elsewhere. The line is about 2 pixels wide at any distance.
+fn brush_ring(pos: vec2<f32>) -> f32 {
+    let d = distance(pos, globals.brush.xy);
+    let width = fwidth(d) * 1.5; // metres per pixel here, times 1.5
+    let ring = 1.0 - smoothstep(0.0, width, abs(d - globals.brush.z));
+    return ring * globals.brush.w;
 }

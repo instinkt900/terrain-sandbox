@@ -10,7 +10,11 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
 
+use glam::Vec2;
+
 use crate::camera::{Camera, CameraController};
+use crate::editor::Editor;
+use crate::editor::pick::pick_terrain;
 use crate::gpu::Gpu;
 use crate::renderer::{RenderStats, Renderer};
 use crate::shader::ShaderWatcher;
@@ -35,6 +39,11 @@ struct State {
     controller: CameraController,
     stats: FrameStats,
     render_stats: RenderStats,
+    editor: Editor,
+    /// Mouse position in pixels, if the mouse is in the window.
+    cursor: Option<Vec2>,
+    /// Left button held, and the press started in the world (not on a panel).
+    editing: bool,
     last_frame: Instant,
 }
 
@@ -72,6 +81,9 @@ impl State {
             controller: CameraController::default(),
             stats: FrameStats::default(),
             render_stats: RenderStats::default(),
+            editor: Editor::default(),
+            cursor: None,
+            editing: false,
             last_frame: Instant::now(),
         })
     }
@@ -94,6 +106,23 @@ impl State {
 
         let dt = frame_time.as_secs_f32().min(0.1); // clamp after a stall
         self.controller.update(&mut self.camera, dt);
+
+        // Where is the mouse pointing on the terrain? Not while looking around or over a panel.
+        let screen = Vec2::new(self.config.width as f32, self.config.height as f32);
+        let hit = match self.cursor {
+            Some(cursor) if !self.controller.looking && !self.overlay.wants_pointer() => {
+                let ray = self.camera.screen_ray(cursor, screen);
+                pick_terrain(&self.renderer.tile.heights, &ray, 2000.0)
+            }
+            _ => None,
+        };
+        if let Some(changed) = self
+            .editor
+            .update(&mut self.renderer.tile, hit, self.editing, dt)
+        {
+            self.renderer.update_terrain(&self.gpu, changed);
+        }
+        self.renderer.brush_ring = hit.map(|p| (p, self.editor.brush.radius));
 
         if let Some(watcher) = &self.shader_watcher {
             let changed = watcher.changed();
@@ -145,6 +174,7 @@ impl State {
             controller,
             stats,
             render_stats,
+            editor,
             config,
             ..
         } = self;
@@ -177,6 +207,9 @@ impl State {
                             ui.colored_label(egui::Color32::LIGHT_RED, error);
                         }
                     });
+                egui::Window::new("Sculpt")
+                    .default_pos([10.0, 220.0])
+                    .show(ctx, |ui| editor.ui(ui));
             },
         );
 
@@ -214,6 +247,21 @@ impl ApplicationHandler for App {
                     state
                         .controller
                         .key(code, event.state == ElementState::Pressed);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                state.cursor = Some(Vec2::new(position.x as f32, position.y as f32));
+            }
+            WindowEvent::CursorLeft { .. } => state.cursor = None,
+            WindowEvent::MouseInput {
+                state: button_state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                // Start a stroke only in the world; always end it on release.
+                let pressed = button_state == ElementState::Pressed;
+                if !pressed || !used_by_ui {
+                    state.editing = pressed;
                 }
             }
             WindowEvent::MouseInput {
