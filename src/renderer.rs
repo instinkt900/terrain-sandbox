@@ -19,6 +19,7 @@ use crate::terrain::heightmap::Heightmap;
 use crate::terrain::horizon::HorizonPass;
 use crate::terrain::pass::{DrawStats, TerrainPass};
 use crate::terrain::tile::TerrainTile;
+use crate::water::WaterPass;
 use crate::world::TileCoord;
 use crate::world::consts::TILE_CELLS;
 use crate::world::tiles::TileMap;
@@ -68,6 +69,7 @@ pub struct Renderer {
     cover: CoverPass,
     sky: SkyPass,
     tonemap: TonemapPass,
+    water: WaterPass,
     /// The scene is drawn here, then tonemapped to the output.
     hdr_view: wgpu::TextureView,
     shadow_map: ShadowMap,
@@ -121,6 +123,7 @@ impl Renderer {
         )?;
         let cover = CoverPass::new(gpu, format, &globals.layout, 1)?;
         let sky = SkyPass::new(&gpu.device, &globals.layout)?;
+        let water = WaterPass::new(&gpu.device, format, &globals.layout)?;
         let hdr_view = create_hdr_target(gpu, width, height);
         let tonemap = TonemapPass::new(&gpu.device, output_format, &globals.layout, &hdr_view)?;
         Ok(Self {
@@ -131,6 +134,7 @@ impl Renderer {
             cover,
             sky,
             tonemap,
+            water,
             hdr_view,
             shadow_map,
             shadows: true,
@@ -166,6 +170,7 @@ impl Renderer {
         self.horizon.set_loaded(&gpu.queue, coord, true);
         if let Some(tile) = tiles.get(coord) {
             self.objects.set_tile(coord, &tile.objects);
+            self.water.set_tile(coord, tile);
         }
         let last = TILE_CELLS;
         let edges = [
@@ -219,6 +224,7 @@ impl Renderer {
     pub fn remove_tile(&mut self, gpu: &Gpu, coord: TileCoord, edited: Option<&Heightmap>) {
         self.terrain.remove_tile(coord);
         self.objects.remove_tile(coord);
+        self.water.remove_tile(coord);
         if let Some(heights) = edited {
             self.horizon.update_tile(&gpu.queue, coord, heights);
         }
@@ -277,6 +283,13 @@ impl Renderer {
                 if changed.zones {
                     self.terrain.set_zones(*coord, &tile.zones);
                 }
+                // The water's depth colours depend on the ground under it, too.
+                if changed.water || changed.heights.is_some() {
+                    self.water.set_tile(*coord, tile);
+                }
+                if changed.water {
+                    self.cover.invalidate(*coord, crate::water::all_chunks()); // no grass under water
+                }
                 for &(cx, cz) in &changed.layers {
                     let layers = &tile.layers[TerrainTile::chunk_index(cx, cz)];
                     self.terrain
@@ -308,7 +321,8 @@ impl Renderer {
                 .and_then(|()| self.objects.reload_shader(&gpu.device, name))
                 .and_then(|()| self.cover.reload_shader(&gpu.device, name))
                 .and_then(|()| self.sky.reload_shader(&gpu.device, name))
-                .and_then(|()| self.tonemap.reload_shader(&gpu.device, name));
+                .and_then(|()| self.tonemap.reload_shader(&gpu.device, name))
+                .and_then(|()| self.water.reload_shader(&gpu.device, name));
             match result {
                 Ok(()) => {
                     log::info!("reloaded {name}");
@@ -356,6 +370,7 @@ impl Renderer {
         self.globals.update(&gpu.queue, &uniform);
         self.terrain.prepare(&gpu.queue, camera.position);
         self.debug.upload(&gpu.queue, camera.position);
+        self.water.prepare(gpu, camera.position);
         let objects = self
             .objects
             .prepare(gpu, camera.position, &frustum, self.shadow_map.radius);
@@ -408,6 +423,9 @@ impl Renderer {
         self.objects.draw(&mut pass);
         self.cover.draw(&mut pass);
         self.debug.draw(&mut pass);
+        // See-through, so after everything solid. (The horizon and sky only fill empty pixels,
+        // so drawing them after the water is fine.)
+        self.water.draw(&mut pass);
         // Where anything is in front, the depth test skips the horizon, and then the sky.
         self.horizon.draw(&mut pass);
         self.sky.draw(&mut pass);

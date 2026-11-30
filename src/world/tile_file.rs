@@ -18,6 +18,7 @@
 //! |   2 + n          |   model name: length (u16), then UTF-8 bytes      |
 //! |   4 × 5          |   x, y, z (tile space), yaw, scale (f32)          |
 //! | 256              | zone id of each chunk (u8)      (version 3 and up) |
+//! | 256 × 5          | water: has water (u8 0/1), height (f32)  (v4 up) |
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -32,7 +33,8 @@ use crate::terrain::tile::TerrainTile;
 const MAGIC: &[u8; 4] = b"TSTL";
 /// Change this when the layout changes, and keep code to read the old versions.
 /// Version 1: heights and layers. Version 2: adds objects. Version 3: adds zones.
-pub const VERSION: u32 = 3;
+/// Version 4: adds water.
+pub const VERSION: u32 = 4;
 
 /// What `read_tile` found.
 pub struct TileFile {
@@ -114,6 +116,10 @@ pub fn write_tile(out: &mut impl Write, coord: TileCoord, tile: &TerrainTile) ->
         }
     }
     out.write_all(&tile.zones)?;
+    for water in &tile.water {
+        out.write_all(&[water.is_some() as u8])?;
+        out.write_all(&water.unwrap_or(0.0).to_le_bytes())?;
+    }
     Ok(())
 }
 
@@ -187,6 +193,16 @@ pub fn read_tile(input: &mut impl Read) -> Result<TileFile, TileFileError> {
     if version >= 3 {
         input.read_exact(&mut zones)?;
     }
+    // Version 4 added water. Older files have none.
+    let mut water = vec![None; chunk_count];
+    if version >= 4 {
+        for level in &mut water {
+            let mut has = [0; 1];
+            input.read_exact(&mut has)?;
+            let height = f32::from_le_bytes(read_u32(input)?.to_le_bytes());
+            *level = (has[0] != 0).then_some(height);
+        }
+    }
 
     let heights = Heightmap {
         size,
@@ -200,6 +216,7 @@ pub fn read_tile(input: &mut impl Read) -> Result<TileFile, TileFileError> {
             layers,
             objects,
             zones,
+            water,
         },
         version,
     })
@@ -238,6 +255,7 @@ mod tests {
         tile.layers[7].ids = [1, 2, 3, 4];
         tile.layers[7].weights[100] = [10, 20, 30, 195];
         tile.zones[40] = 2;
+        tile.water[41] = Some(-1.5);
         tile.objects.push(ObjectInstance {
             model: "tree_pine".into(),
             position: [1.0, 2.0, 3.0],
@@ -258,7 +276,7 @@ mod tests {
             .iter()
             .map(|o| 2 + o.model.len() + 20)
             .sum::<usize>();
-        bytes.truncate(bytes.len() - object_bytes - tile.zones.len());
+        bytes.truncate(bytes.len() - object_bytes - tile.zones.len() - tile.water.len() * 5);
         bytes
     }
 
@@ -275,6 +293,7 @@ mod tests {
         assert_eq!(file.tile.layers, tile.layers);
         assert_eq!(file.tile.objects, tile.objects);
         assert_eq!(file.tile.zones, tile.zones);
+        assert_eq!(file.tile.water, tile.water);
     }
 
     #[test]
@@ -296,7 +315,11 @@ mod tests {
         let chunks = 4 + 256 * (4 + 64 * 64 * 4);
         let objects = 4 + (2 + "tree_pine".len() + 5 * 4);
         let zones = 256;
-        assert_eq!(bytes.len(), header + heights + chunks + objects + zones);
+        let water = 256 * 5;
+        assert_eq!(
+            bytes.len(),
+            header + heights + chunks + objects + zones + water
+        );
     }
 
     #[test]

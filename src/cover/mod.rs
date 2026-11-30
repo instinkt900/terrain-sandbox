@@ -72,6 +72,13 @@ pub fn generate_chunk(
             let r = |k: u32| random01(gx, gz, seed.wrapping_add(k));
             let x = cx as f32 * CHUNK_SIZE + (ix as f32 + r(1)) * step;
             let z = cz as f32 * CHUNK_SIZE + (iz as f32 + r(2)) * step;
+            // Nothing grows under water.
+            if tile
+                .water_at(x, z)
+                .is_some_and(|level| level > tile.heights.sample(x, z))
+            {
+                continue;
+            }
             // Each kind that grows here claims a slice of [0, 1), as big as its share.
             // A random number picks one of them, or none.
             let pick = r(3);

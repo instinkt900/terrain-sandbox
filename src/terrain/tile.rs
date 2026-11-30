@@ -21,6 +21,8 @@ pub struct TerrainTile {
     pub objects: Vec<ObjectInstance>,
     /// Zone id of each chunk, row by row (see `src/zones.rs`).
     pub zones: Vec<u8>,
+    /// Water surface height of each chunk, if it has water.
+    pub water: Vec<Option<f32>>,
 }
 
 impl TerrainTile {
@@ -36,6 +38,7 @@ impl TerrainTile {
             layers: vec![ChunkLayers::single(GRASS); CHUNKS_PER_TILE * CHUNKS_PER_TILE],
             objects: Vec::new(),
             zones: vec![0; CHUNKS_PER_TILE * CHUNKS_PER_TILE],
+            water: vec![None; CHUNKS_PER_TILE * CHUNKS_PER_TILE],
         };
         tile.auto_paint(seed, (ox, oz));
         tile
@@ -48,6 +51,7 @@ impl TerrainTile {
             layers: vec![ChunkLayers::single(GRASS); CHUNKS_PER_TILE * CHUNKS_PER_TILE],
             objects: Vec::new(),
             zones: vec![0; CHUNKS_PER_TILE * CHUNKS_PER_TILE],
+            water: vec![None; CHUNKS_PER_TILE * CHUNKS_PER_TILE],
         }
     }
 
@@ -67,6 +71,12 @@ impl TerrainTile {
             .filter(|&slot| layers.ids[slot] == id)
             .map(|slot| w[slot] as f32 / 255.0)
             .sum()
+    }
+
+    /// The water surface height at a point (tile space), if its chunk has water.
+    pub fn water_at(&self, x: f32, z: f32) -> Option<f32> {
+        let cell = |v: f32| ((v / CHUNK_SIZE) as usize).min(CHUNKS_PER_TILE - 1);
+        self.water[Self::chunk_index(cell(x), cell(z))]
     }
 
     /// The opposite of `chunk_index`.

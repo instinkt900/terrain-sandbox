@@ -22,7 +22,8 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use sculpt::{Brush, SculptTool, VertexRect};
 use undo::{
-    Changed, Edit, EditGroup, HeightEdit, ObjectEdit, PaintEdit, TileChanges, UndoStack, ZoneEdit,
+    Changed, Edit, EditGroup, HeightEdit, ObjectEdit, PaintEdit, TileChanges, UndoStack, WaterEdit,
+    ZoneEdit,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +32,7 @@ pub enum Mode {
     Paint,
     Objects,
     Zones,
+    Water,
 }
 
 /// What the current stroke has changed so far in one tile.
@@ -46,13 +48,16 @@ struct TileStroke {
     objects_before: Option<Vec<ObjectInstance>>,
     /// The tile's chunk zones before the stroke (zone brush only).
     zones_before: Option<Vec<u8>>,
+    /// The tile's water before the stroke (water brush only).
+    water_before: Option<Vec<Option<f32>>>,
 }
 
 /// The current stroke, so it can become one undo step.
 #[derive(Default)]
 struct Stroke {
     tiles: HashMap<TileCoord, TileStroke>,
-    /// Flatten pulls towards the height where the stroke started.
+    /// Flatten pulls towards the height where the stroke started. The water brush uses it as
+    /// the water level: you click on the bank where the water line should be.
     flatten_height: Option<f32>,
 }
 
@@ -70,6 +75,8 @@ pub struct Editor {
     pub scatter_density: f32,
     /// Zone id the zone brush paints.
     pub zone_id: u8,
+    /// Water brush: true fills chunks with water, false removes it.
+    pub water_fill: bool,
     rng: StdRng,
     /// The mouse button was down last frame (to place one object per click).
     was_down: bool,
@@ -90,6 +97,7 @@ impl Default for Editor {
             object_model: "tree_pine".into(),
             scatter_density: 2.0,
             zone_id: 1,
+            water_fill: true,
             rng: StdRng::seed_from_u64(1),
             was_down: false,
             hit: None,
@@ -123,6 +131,9 @@ impl Editor {
         }
         if self.mode == Mode::Zones {
             return self.update_zones(tiles, hit);
+        }
+        if self.mode == Mode::Water {
+            return self.update_water(tiles, hit);
         }
         let stroke = self.stroke.get_or_insert_with(Stroke::default);
         let flatten_height = *stroke.flatten_height.get_or_insert(hit.y);
@@ -159,7 +170,7 @@ impl Editor {
                         ..Default::default()
                     }
                 }
-                Mode::Objects | Mode::Zones => unreachable!("handled above"),
+                Mode::Objects | Mode::Zones | Mode::Water => unreachable!("handled above"),
                 Mode::Paint => {
                     let center = Vec2::new(local.x, local.z);
                     let before = &mut tile_stroke.layers_before;
@@ -287,6 +298,49 @@ impl Editor {
         changes
     }
 
+    /// One frame of the water brush: chunks whose centre is inside the brush get water at the
+    /// height where the stroke started (or lose their water).
+    fn update_water(&mut self, tiles: &mut TileMap, hit: Vec3) -> TileChanges {
+        let stroke = self.stroke.get_or_insert_with(Stroke::default);
+        let level = *stroke.flatten_height.get_or_insert(hit.y);
+        let new = if self.water_fill { Some(level) } else { None };
+        let mut changes = Vec::new();
+        for coord in tiles_under(hit, self.brush.radius) {
+            let Some(loaded) = tiles.tiles.get_mut(&coord) else {
+                continue;
+            };
+            let (ox, oz) = coord.origin();
+            let before = loaded.tile.water.clone();
+            for (index, water) in loaded.tile.water.iter_mut().enumerate() {
+                let (cx, cz) = crate::terrain::tile::TerrainTile::chunk_coords(index);
+                let centre = Vec2::new(
+                    ox + (cx as f32 + 0.5) * CHUNK_SIZE,
+                    oz + (cz as f32 + 0.5) * CHUNK_SIZE,
+                );
+                if centre.distance(Vec2::new(hit.x, hit.z)) <= self.brush.radius {
+                    *water = new;
+                }
+            }
+            if loaded.tile.water != before {
+                stroke
+                    .tiles
+                    .entry(coord)
+                    .or_default()
+                    .water_before
+                    .get_or_insert(before);
+                loaded.unsaved = true;
+                changes.push((
+                    coord,
+                    Changed {
+                        water: true,
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        changes
+    }
+
     /// The mouse button was released: turn the stroke into one undo step.
     fn finish_stroke(&mut self, tiles: &TileMap) {
         let Some(stroke) = self.stroke.take() else {
@@ -328,6 +382,13 @@ impl Editor {
                     after: tile.zones.clone(),
                 }));
             }
+            if let Some(before) = tile_stroke.water_before {
+                edits.push(Box::new(WaterEdit {
+                    coord,
+                    before,
+                    after: tile.water.clone(),
+                }));
+            }
         }
         match edits.len() {
             0 => {}
@@ -362,6 +423,7 @@ impl Editor {
             ui.selectable_value(&mut self.mode, Mode::Paint, "Paint");
             ui.selectable_value(&mut self.mode, Mode::Objects, "Objects");
             ui.selectable_value(&mut self.mode, Mode::Zones, "Zones");
+            ui.selectable_value(&mut self.mode, Mode::Water, "Water");
         });
         ui.separator();
         match self.mode {
@@ -378,6 +440,13 @@ impl Editor {
                         ui.selectable_value(&mut self.paint_id, id as u8, ground.name);
                     }
                 });
+            }
+            Mode::Water => {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.water_fill, true, "Fill");
+                    ui.selectable_value(&mut self.water_fill, false, "Remove");
+                });
+                ui.label("Fill: the water surface is at the height where you start the stroke.");
             }
             Mode::Zones => {
                 ui.horizontal_wrapped(|ui| {
@@ -616,6 +685,24 @@ mod tests {
         assert_eq!(editor.history.can_undo(), Some("zones"));
         editor.undo(&mut tiles);
         assert!(tiles.get(A).unwrap().zones.iter().all(|&z| z == 0));
+    }
+
+    #[test]
+    fn water_brush_fills_at_the_start_height_and_undoes() {
+        let mut tiles = map_with(&[A]);
+        let mut editor = Editor {
+            mode: Mode::Water,
+            ..Default::default()
+        };
+        editor.brush.radius = 12.0;
+        editor.update(&mut tiles, Some(Vec3::new(32.0, 3.0, 32.0)), true, 0.1);
+        // Later frames of the same stroke keep the first height.
+        editor.update(&mut tiles, Some(Vec3::new(32.0, 9.0, 32.0)), true, 0.1);
+        editor.update(&mut tiles, None, false, 0.0);
+        let water = &tiles.get(A).unwrap().water;
+        assert_eq!(water.iter().filter(|w| **w == Some(3.0)).count(), 4);
+        editor.undo(&mut tiles);
+        assert!(tiles.get(A).unwrap().water.iter().all(Option::is_none));
     }
 
     #[test]

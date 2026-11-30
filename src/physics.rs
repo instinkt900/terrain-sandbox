@@ -32,6 +32,8 @@ pub struct Character {
     /// Vertical speed, m/s (gravity and jumps).
     pub vertical_speed: f32,
     pub grounded: bool,
+    /// In water deep enough to swim.
+    pub swimming: bool,
 }
 
 impl Character {
@@ -47,6 +49,7 @@ impl Character {
             position: centre,
             vertical_speed: 0.0,
             grounded: false,
+            swimming: false,
         }
     }
 
@@ -200,14 +203,33 @@ impl Physics {
 
     /// Move the character by `walk` (horizontal, m/s) for `dt` seconds, with gravity.
     /// The controller slides along walls, climbs steps and stops on steep slopes.
-    pub fn move_character(&mut self, character: &mut Character, walk: Vec3, jump: bool, dt: f32) {
+    /// `water` is the water surface height here, if any: deep enough, the character swims.
+    pub fn move_character(
+        &mut self,
+        character: &mut Character,
+        walk: Vec3,
+        jump: bool,
+        dt: f32,
+        water: Option<f32>,
+    ) {
         self.flush();
         const GRAVITY: f32 = 9.81;
         const JUMP_SPEED: f32 = 5.0;
-        if character.grounded {
-            character.vertical_speed = if jump { JUMP_SPEED } else { 0.0 };
+        // Swimming when the chest (the capsule's centre) is under the surface.
+        character.swimming = water.is_some_and(|level| character.position.y < level);
+        let mut walk = walk;
+        if character.swimming {
+            // No gravity: sink slowly, or swim up with Space, but not out of the water.
+            let level = water.unwrap();
+            let below = level - character.position.y;
+            character.vertical_speed = if jump && below > 0.2 { 2.0 } else { -0.5 };
+            walk *= 0.5;
+        } else {
+            if character.grounded {
+                character.vertical_speed = if jump { JUMP_SPEED } else { 0.0 };
+            }
+            character.vertical_speed -= GRAVITY * dt;
         }
-        character.vertical_speed -= GRAVITY * dt;
 
         let desired = Vec3::new(walk.x, 0.0, walk.z) * dt + Vec3::Y * character.vertical_speed * dt;
         let shape = Capsule::new_y(Character::HALF_HEIGHT, Character::RADIUS);
@@ -294,7 +316,7 @@ mod tests {
     fn simulate(physics: &mut Physics, character: &mut Character, walk: Vec3, seconds: f32) {
         let dt = 1.0 / 60.0;
         for _ in 0..(seconds / dt) as usize {
-            physics.move_character(character, walk, false, dt);
+            physics.move_character(character, walk, false, dt, None);
         }
     }
 
@@ -330,6 +352,32 @@ mod tests {
             (character.feet().y - ground).abs() < 0.3,
             "feet {} vs ground {ground}",
             character.feet().y
+        );
+    }
+
+    #[test]
+    fn character_swims_up_and_sinks_slowly() {
+        // A lake bed 10 m down, water at 0.
+        let mut physics =
+            physics_with(Heightmap::from_fn(TILE_VERTS, VERTEX_SPACING, |_, _| -10.0));
+        let mut character = Character::standing_at(Vec3::new(100.0, -2.0, 100.0));
+        let dt = 1.0 / 60.0;
+        for _ in 0..60 {
+            physics.move_character(&mut character, Vec3::ZERO, false, dt, Some(0.0));
+        }
+        assert!(character.swimming);
+        assert!(
+            character.position.y > -3.5,
+            "sank to {} in a second: too fast",
+            character.position.y
+        );
+        for _ in 0..240 {
+            physics.move_character(&mut character, Vec3::ZERO, true, dt, Some(0.0));
+        }
+        assert!(
+            (-0.6..0.1).contains(&character.position.y),
+            "swam to {}",
+            character.position.y
         );
     }
 

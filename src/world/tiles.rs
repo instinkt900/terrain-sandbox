@@ -66,6 +66,13 @@ impl TileMap {
         Some(self.get(coord)?.heights.sample(x - ox, z - oz))
     }
 
+    /// The water surface height at a world position, if there is water there.
+    pub fn water_at(&self, x: f32, z: f32) -> Option<f32> {
+        let coord = TileCoord::at(x, z);
+        let (ox, oz) = coord.origin();
+        self.get(coord)?.water_at(x - ox, z - oz)
+    }
+
     /// Height of vertex (x, z) of tile `coord`, where x and z may be one step outside the tile
     /// (-1 or TILE_VERTS). Then the neighbour tile is read, so normals on tile edges are right.
     /// If the neighbour is not loaded, the edge is clamped, as inside a single heightmap.
