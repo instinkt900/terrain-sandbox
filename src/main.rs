@@ -9,7 +9,7 @@ use winit::event_loop::EventLoop;
 /// Command line:
 ///   terrain-sandbox                                  open the window
 ///   terrain-sandbox --screenshot out.png             render one frame to a PNG, no window
-///       [--camera x,y,z,yaw_deg,pitch_deg] [--size 1280x720]
+///       [--camera x,y,z,yaw_deg,pitch_deg] [--size 1280x720] [--hour 10.0]
 ///   --world DIR                                      world folder (default: worlds/default)
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(
@@ -38,12 +38,17 @@ fn main() -> anyhow::Result<()> {
             Some(text) => parse_size(text)?,
             None => (1280, 720),
         };
+        let hour = match value_of("--hour") {
+            Some(text) => text.parse()?,
+            None => 10.0,
+        };
         return terrain_sandbox::screenshot::save(
             &world,
             &PathBuf::from(path),
             &camera,
             width,
             height,
+            hour,
         );
     }
 

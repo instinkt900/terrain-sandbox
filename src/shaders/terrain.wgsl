@@ -1,13 +1,4 @@
-struct Globals {
-    // Camera-relative: transforms (world position - camera position) to clip space.
-    view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
-    // xyz = direction *towards* the sun, normalised.
-    sun_dir: vec4<f32>,
-    // Editor brush ring: xy = centre (world x, z), z = radius, w = 1 when shown.
-    brush: vec4<f32>,
-};
-@group(0) @binding(0) var<uniform> globals: Globals;
+#include "common.wgsl"
 
 // Bind group 1: the terrain material.
 @group(1) @binding(0) var ground_textures: texture_2d_array<f32>;
@@ -40,6 +31,8 @@ struct VertexOut {
     @builtin(position) clip_position: vec4<f32>,
     // Position inside the tile (metres from its corner).
     @location(0) local_pos: vec3<f32>,
+    // Position relative to the camera, for fog.
+    @location(3) relative: vec3<f32>,
     @location(1) normal: vec3<f32>,
     // The same for every vertex of a draw, so do not interpolate it.
     @location(2) @interpolate(flat) chunk: u32,
@@ -52,6 +45,7 @@ fn vs_main(in: VertexIn, @builtin(instance_index) chunk: u32) -> VertexOut {
     let relative = in.position + tile.offset.xyz;
     out.clip_position = globals.view_proj * vec4<f32>(relative, 1.0);
     out.local_pos = in.position;
+    out.relative = relative;
     out.normal = in.normal;
     out.chunk = chunk;
     return out;
@@ -85,10 +79,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         + textureSample(ground_textures, ground_sampler, uv, ids.z).rgb * w.z
         + textureSample(ground_textures, ground_sampler, uv, ids.w).rgb * w.w;
 
-    // Sun (Lambert) plus a sky/ground ambient term.
-    let sun = max(dot(n, globals.sun_dir.xyz), 0.0) * vec3<f32>(1.0, 0.95, 0.85);
-    let ambient = mix(vec3<f32>(0.10, 0.09, 0.08), vec3<f32>(0.25, 0.30, 0.40), n.y * 0.5 + 0.5);
-    let lit = albedo * (sun + ambient);
+    let lit = apply_fog(shade(albedo, n), in.relative);
     let world_xz = tile.origin.xz + in.local_pos.xz;
     return vec4<f32>(mix(lit, vec3<f32>(1.0, 0.85, 0.2), brush_ring(world_xz)), 1.0);
 }

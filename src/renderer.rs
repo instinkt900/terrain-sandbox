@@ -12,6 +12,8 @@ use crate::gpu::Gpu;
 use crate::math::Frustum;
 use crate::objects::library::ModelLibrary;
 use crate::objects::pass::{ObjectPass, ObjectStats};
+use crate::sky::light::{LightProfile, sun_direction};
+use crate::sky::pass::{HDR_FORMAT, SkyPass, TonemapPass};
 use crate::terrain::heightmap::Heightmap;
 use crate::terrain::horizon::HorizonPass;
 use crate::terrain::pass::{DrawStats, TerrainPass};
@@ -20,29 +22,31 @@ use crate::world::TileCoord;
 use crate::world::consts::TILE_CELLS;
 use crate::world::tiles::TileMap;
 
-/// Direction towards the sun: from the north-west (+z is south), 40° above the horizon.
-pub fn sun_direction() -> Vec3 {
-    let elevation = 40f32.to_radians();
-    let azimuth = 225f32.to_radians();
-    Vec3::new(
-        elevation.cos() * azimuth.sin(),
-        elevation.sin(),
-        elevation.cos() * azimuth.cos(),
-    )
-}
-
 /// A horizon far below the ground, for tests that do not have a world folder.
 pub fn flat_horizon() -> Vec<f32> {
     let size = 2 * crate::world::consts::HALF_WORLD_TILES as usize * 4 + 1;
     vec![-1000.0; size * size]
 }
 
-pub const SKY_COLOR: wgpu::Color = wgpu::Color {
-    r: 0.35,
-    g: 0.55,
-    b: 0.85,
-    a: 1.0,
-};
+/// The HDR colour target and its view.
+fn create_hdr_target(gpu: &Gpu, width: u32, height: u32) -> wgpu::TextureView {
+    gpu.device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("hdr target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
 
 /// Numbers from the last frame, for the overlay.
 #[derive(Clone, Copy, Debug, Default)]
@@ -60,6 +64,13 @@ pub struct Renderer {
     horizon: HorizonPass,
     objects: ObjectPass,
     cover: CoverPass,
+    sky: SkyPass,
+    tonemap: TonemapPass,
+    /// The scene is drawn here, then tonemapped to the output.
+    hdr_view: wgpu::TextureView,
+    /// Time of day, 0..24.
+    pub hour: f32,
+    pub light: LightProfile,
     /// Seconds since start, for animation (wind).
     pub time: f32,
     /// Wind strength (0..1) and direction (x, z).
@@ -75,26 +86,37 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    /// `output_format` is the format of the targets `render` draws to (the window, a screenshot).
+    /// The scene passes draw to an HDR texture; only the tonemap pass uses `output_format`.
     pub fn new(
         gpu: &Gpu,
-        format: wgpu::TextureFormat,
+        output_format: wgpu::TextureFormat,
         width: u32,
         height: u32,
         horizon_heights: Vec<f32>,
         library: &ModelLibrary,
     ) -> anyhow::Result<Self> {
         let globals = Globals::new(&gpu.device);
+        let format = HDR_FORMAT;
         let terrain = TerrainPass::new(gpu, format, &globals.layout)?;
         let horizon = HorizonPass::new(gpu, format, &globals.layout, horizon_heights)?;
         let debug = DebugDraw::new(&gpu.device, format, &globals.layout)?;
         let objects = ObjectPass::new(gpu, format, &globals.layout, library)?;
         let cover = CoverPass::new(gpu, format, &globals.layout, 1)?;
+        let sky = SkyPass::new(&gpu.device, &globals.layout)?;
+        let hdr_view = create_hdr_target(gpu, width, height);
+        let tonemap = TonemapPass::new(&gpu.device, output_format, &globals.layout, &hdr_view)?;
         Ok(Self {
             globals,
             terrain,
             horizon,
             objects,
             cover,
+            sky,
+            tonemap,
+            hdr_view,
+            hour: 10.0,
+            light: LightProfile::load_default(),
             time: 0.0,
             wind: (0.5, glam::Vec2::new(0.8, 0.6)),
             debug,
@@ -108,6 +130,8 @@ impl Renderer {
     pub fn resize(&mut self, gpu: &Gpu, width: u32, height: u32) {
         self.size = (width, height);
         self.depth_view = gpu.create_depth_view(width, height);
+        self.hdr_view = create_hdr_target(gpu, width, height);
+        self.tonemap.set_input(&gpu.device, &self.hdr_view);
     }
 
     /// Upload a newly loaded tile, and refresh its neighbours' edge chunks: their normals
@@ -254,7 +278,9 @@ impl Renderer {
                 .and_then(|()| self.horizon.reload_shader(&gpu.device, name))
                 .and_then(|()| self.debug.reload_shader(&gpu.device, name))
                 .and_then(|()| self.objects.reload_shader(&gpu.device, name))
-                .and_then(|()| self.cover.reload_shader(&gpu.device, name));
+                .and_then(|()| self.cover.reload_shader(&gpu.device, name))
+                .and_then(|()| self.sky.reload_shader(&gpu.device, name))
+                .and_then(|()| self.tonemap.reload_shader(&gpu.device, name));
             match result {
                 Ok(()) => {
                     log::info!("reloaded {name}");
@@ -280,7 +306,9 @@ impl Renderer {
         // Culling works in world space; the shaders work relative to the camera.
         let frustum = Frustum::from_view_proj(camera.view_projection(aspect));
         let view_proj = camera.view_projection_relative(aspect);
-        let mut uniform = GlobalsUniform::new(view_proj, camera.position, sun_direction());
+        let light = self.light.sample(self.hour);
+        let mut uniform =
+            GlobalsUniform::new(view_proj, camera.position, sun_direction(self.hour), &light);
         if let Some((center, radius)) = self.brush_ring {
             uniform.brush = [center.x, center.z, radius, 1.0];
         }
@@ -295,11 +323,12 @@ impl Renderer {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
+                view: &self.hdr_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(SKY_COLOR),
+                    // Every pixel is drawn (the sky fills the rest), so the clear colour never shows.
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -318,8 +347,29 @@ impl Renderer {
         self.objects.draw(&mut pass);
         self.cover.draw(&mut pass);
         self.debug.draw(&mut pass);
-        // Last: where anything is in front, the depth test skips the horizon.
+        // Where anything is in front, the depth test skips the horizon, and then the sky.
         self.horizon.draw(&mut pass);
+        self.sky.draw(&mut pass);
+        drop(pass);
+
+        // HDR to the output, with exposure and the filmic curve.
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("tonemap"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_bind_group(0, &self.globals.bind_group, &[]);
+        self.tonemap.draw(&mut pass);
+        drop(pass);
+
         RenderStats {
             terrain,
             objects,

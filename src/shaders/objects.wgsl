@@ -1,13 +1,6 @@
 // Placed objects: instanced meshes with vertex colours, sun lighting and a distance fade.
 
-struct Globals {
-    // Camera-relative: transforms (world position - camera position) to clip space.
-    view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
-    sun_dir: vec4<f32>,
-    brush: vec4<f32>,
-};
-@group(0) @binding(0) var<uniform> globals: Globals;
+#include "common.wgsl"
 
 struct VertexIn {
     // Per vertex: the model.
@@ -24,6 +17,7 @@ struct VertexOut {
     @location(0) normal: vec3<f32>,
     @location(1) color: vec3<f32>,
     @location(2) fade: f32,
+    @location(3) relative: vec3<f32>,
 };
 
 // Turn a vector around the Y axis. Positive angles turn left (counter-clockwise from above),
@@ -43,6 +37,7 @@ fn vs_main(in: VertexIn) -> VertexOut {
     out.normal = rotate_y(in.normal, yaw);
     out.color = in.color;
     out.fade = in.scale_fade.y;
+    out.relative = relative;
     return out;
 }
 
@@ -59,8 +54,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if in.fade < dither(in.clip_position.xy) {
         discard;
     }
-    let n = normalize(in.normal);
-    let sun = max(dot(n, globals.sun_dir.xyz), 0.0) * vec3<f32>(1.0, 0.95, 0.85);
-    let ambient = mix(vec3<f32>(0.10, 0.09, 0.08), vec3<f32>(0.25, 0.30, 0.40), n.y * 0.5 + 0.5);
-    return vec4<f32>(in.color * (sun + ambient), 1.0);
+    let lit = shade(in.color, normalize(in.normal));
+    return vec4<f32>(apply_fog(lit, in.relative), 1.0);
 }

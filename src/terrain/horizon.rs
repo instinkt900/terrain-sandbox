@@ -212,7 +212,7 @@ impl HorizonPass {
     }
 
     pub fn reload_shader(&mut self, device: &wgpu::Device, name: &str) -> Result<(), String> {
-        if name != SHADER {
+        if !shader::affects(name, SHADER) {
             return Ok(());
         }
         let source = shader::load_wgsl(SHADER)?;
