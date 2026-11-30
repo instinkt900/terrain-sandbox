@@ -507,10 +507,16 @@ mod tests {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             renderer.render(&gpu, &mut encoder, &view, &camera);
             gpu.queue.submit([encoder.finish()]);
-            gpu.read_texture_rgba8(&target).iter().map(|&b| b as u64).sum::<u64>()
+            gpu.read_texture_rgba8(&target)
+                .iter()
+                .map(|&b| b as u64)
+                .sum::<u64>()
         };
         let lit = brightness(false);
         let shadowed = brightness(true);
-        assert!(shadowed < lit * 97 / 100, "shadowed {shadowed} vs lit {lit}");
+        assert!(
+            shadowed < lit * 97 / 100,
+            "shadowed {shadowed} vs lit {lit}"
+        );
     }
 }

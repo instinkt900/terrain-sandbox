@@ -17,6 +17,7 @@
 //! | per object:      |                                                   |
 //! |   2 + n          |   model name: length (u16), then UTF-8 bytes      |
 //! |   4 × 5          |   x, y, z (tile space), yaw, scale (f32)          |
+//! | 256              | zone id of each chunk (u8)      (version 3 and up) |
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -30,8 +31,8 @@ use crate::terrain::tile::TerrainTile;
 
 const MAGIC: &[u8; 4] = b"TSTL";
 /// Change this when the layout changes, and keep code to read the old versions.
-/// Version 1: heights and layers. Version 2: adds objects.
-pub const VERSION: u32 = 2;
+/// Version 1: heights and layers. Version 2: adds objects. Version 3: adds zones.
+pub const VERSION: u32 = 3;
 
 /// What `read_tile` found.
 pub struct TileFile {
@@ -112,6 +113,7 @@ pub fn write_tile(out: &mut impl Write, coord: TileCoord, tile: &TerrainTile) ->
             out.write_all(&v.to_le_bytes())?;
         }
     }
+    out.write_all(&tile.zones)?;
     Ok(())
 }
 
@@ -180,6 +182,12 @@ pub fn read_tile(input: &mut impl Read) -> Result<TileFile, TileFileError> {
         }
     }
 
+    // Version 3 added a zone id per chunk. Older files are all zone 0.
+    let mut zones = vec![0; chunk_count];
+    if version >= 3 {
+        input.read_exact(&mut zones)?;
+    }
+
     let heights = Heightmap {
         size,
         spacing: VERTEX_SPACING,
@@ -191,6 +199,7 @@ pub fn read_tile(input: &mut impl Read) -> Result<TileFile, TileFileError> {
             heights,
             layers,
             objects,
+            zones,
         },
         version,
     })
@@ -228,6 +237,7 @@ mod tests {
         tile.heights.set(256, 256, -3.0);
         tile.layers[7].ids = [1, 2, 3, 4];
         tile.layers[7].weights[100] = [10, 20, 30, 195];
+        tile.zones[40] = 2;
         tile.objects.push(ObjectInstance {
             model: "tree_pine".into(),
             position: [1.0, 2.0, 3.0],
@@ -242,13 +252,13 @@ mod tests {
         let mut bytes = Vec::new();
         write_tile(&mut bytes, TileCoord { x: 0, z: 0 }, tile).unwrap();
         bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
-        // Version 1 ends after the layers: drop the object block.
+        // Version 1 ends after the layers: drop the object and zone blocks.
         let object_bytes = 4 + tile
             .objects
             .iter()
             .map(|o| 2 + o.model.len() + 20)
             .sum::<usize>();
-        bytes.truncate(bytes.len() - object_bytes);
+        bytes.truncate(bytes.len() - object_bytes - tile.zones.len());
         bytes
     }
 
@@ -264,6 +274,7 @@ mod tests {
         assert_eq!(file.tile.heights.heights, tile.heights.heights);
         assert_eq!(file.tile.layers, tile.layers);
         assert_eq!(file.tile.objects, tile.objects);
+        assert_eq!(file.tile.zones, tile.zones);
     }
 
     #[test]
@@ -273,6 +284,7 @@ mod tests {
         assert_eq!(file.version, 1);
         assert_eq!(file.tile.heights.heights, tile.heights.heights);
         assert!(file.tile.objects.is_empty());
+        assert!(file.tile.zones.iter().all(|&z| z == 0));
     }
 
     #[test]
@@ -283,7 +295,8 @@ mod tests {
         let heights = 257 * 257 * 4;
         let chunks = 4 + 256 * (4 + 64 * 64 * 4);
         let objects = 4 + (2 + "tree_pine".len() + 5 * 4);
-        assert_eq!(bytes.len(), header + heights + chunks + objects);
+        let zones = 256;
+        assert_eq!(bytes.len(), header + heights + chunks + objects + zones);
     }
 
     #[test]
