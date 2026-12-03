@@ -35,6 +35,6 @@ code at the end of the series.
 ## Layout
 
 - `src/`: the application.
-- `assets/`: models and textures.
+- `assets/`: models, lighting settings and zone data.
 - `tools/`: scripts used to write and check the tutorial (snippet checks, diff sections). You do not need
   them to build the code.
