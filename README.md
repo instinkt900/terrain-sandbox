@@ -38,3 +38,7 @@ code at the end of the series.
 - `assets/`: models, lighting settings and zone data.
 - `tools/`: scripts used to write and check the tutorial (snippet checks, diff sections). You do not need
   them to build the code.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
