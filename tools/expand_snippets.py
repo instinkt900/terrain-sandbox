@@ -12,12 +12,16 @@ Markers:
   %% code: ch03 src/camera.rs from="fn update" to="    }" %%  from the line containing `from` to
                                                              the first later line equal to `to`
   %% diff: ch02 ch03 src/app.rs %%                        unified diff between two tags
+  %% diff: ch02 ch03 src/app.rs tests %%                  only the hunks in the test module
+  %% diff: ch02 ch03 src/app.rs code %%                   only the hunks before the test module
+  %% diff: ch02 ch03 src/app.rs lines=10-40 %%            only hunks starting in these new lines
+  %% diff: ch02 ch03 src/app.rs item="fn update(" %%       only the changes inside this item
 
 Add `skip=N` to `item`/`from` to use the N+1th match.
 
 usage: expand_snippets.py CHAPTER.md [...]
 """
-import re, shlex, subprocess, sys
+import difflib, re, shlex, subprocess, sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -56,7 +60,7 @@ def code_block(args):
                    if lines[j].strip() in ("}", "};", "});") and len(lines[j]) - len(lines[j].lstrip()) == indent)
         # Keep doc comments and attributes directly above the item.
         k = i
-        while k > 0 and lines[k - 1].strip().startswith(("///", "#[")):
+        while k > 0 and lines[k - 1].strip().startswith(("///", "#[", "@")):
             k -= 1
         body = lines[k : end + 1]
     elif "from" in opts:
@@ -77,12 +81,84 @@ def code_block(args):
     return LANG.get(Path(path).suffix, ""), body
 
 
+def test_start(tag, path):
+    """The line where the file's `#[cfg(test)]` module starts at `tag`."""
+    for no, line in enumerate(show(tag, path), 1):
+        if line.strip() == "#[cfg(test)]":
+            return no
+    return 10**9
+
+
+def item_range(lines, text):
+    """0-based [start, end) of the item that starts at the line containing `text`, or None."""
+    i = next((k for k, l in enumerate(lines) if text in l), None)
+    if i is None:
+        return None
+    indent = len(lines[i]) - len(lines[i].lstrip())
+    end = next(j for j in range(i + 1, len(lines))
+               if lines[j].strip() in ("}", "};", "});") and len(lines[j]) - len(lines[j].lstrip()) == indent)
+    while i > 0 and lines[i - 1].strip().startswith(("///", "#[", "@")):
+        i -= 1
+    return i, end + 1
+
+
+def region_diff(old_file, o0, o1, new_file, n0, n1):
+    """Unified diff of old_file[o0:o1] against new_file[n0:n1], with file line numbers in the hunk
+    headers. Each header names the nearest line above the hunk that starts with a letter, like git."""
+    old, new = old_file[o0:o1], new_file[n0:n1]
+    out = []
+    sm = difflib.SequenceMatcher(None, old, new, autojunk=False)
+    for group in sm.get_grouped_opcodes(3):
+        i1, i2, j1, j2 = group[0][1], group[-1][2], group[0][3], group[-1][4]
+        ctx = next((l for l in reversed(old_file[: o0 + i1]) if re.match(r"[A-Za-z_$]", l)), "")
+        head = f"@@ -{o0 + i1 + 1},{i2 - i1} +{n0 + j1 + 1},{j2 - j1} @@"
+        out.append(f"{head} {ctx}".rstrip())
+        for tag, a1, a2, b1, b2 in group:
+            if tag == "equal":
+                out += [" " + l for l in old[a1:a2]]
+                continue
+            out += ["-" + l for l in old[a1:a2]]
+            out += ["+" + l for l in new[b1:b2]]
+    return out
+
+
 def diff_block(args):
-    a, b, path = shlex.split(args)
-    r = subprocess.run(["git", "-C", REPO, "diff", "-U3", f"{a}", f"{b}", "--", path],
-                       capture_output=True, text=True, check=True)
-    out = [l for l in r.stdout.splitlines()
-           if not l.startswith(("diff --git", "index ", "--- ", "+++ "))]
+    a, b, path, *scope = shlex.split(args)
+    if not scope or scope[0].startswith("lines="):
+        r = subprocess.run(["git", "-C", REPO, "diff", "-U3", f"{a}", f"{b}", "--", path],
+                           capture_output=True, text=True, check=True)
+        lines = [l for l in r.stdout.splitlines()
+                 if not l.startswith(("diff --git", "index ", "--- ", "+++ "))]
+        if not scope:
+            return "diff", lines
+        lo, hi = map(int, scope[0][6:].split("-"))
+        # Keep whole hunks whose new side starts in [lo, hi].
+        out, keep = [], False
+        for l in lines:
+            if l.startswith("@@"):
+                start = int(re.match(r"@@ -\S+ \+(\d+)", l).group(1))
+                keep = lo <= start + 3 <= hi or lo <= start <= hi
+            if keep:
+                out.append(l)
+    else:
+        old, new = show(a, path), show(b, path)
+        if scope[0] in ("tests", "code"):
+            ot, nt = test_start(a, path) - 1, test_start(b, path) - 1
+            if scope[0] == "tests":
+                out = region_diff(old, ot, len(old), new, nt, len(new))
+            else:
+                out = region_diff(old, 0, ot, new, 0, nt)
+        elif scope[0].startswith("item="):
+            text = scope[0][5:]
+            nr = item_range(new, text)
+            if nr is None:
+                raise SystemExit(f"diff {args}: item not found at {b}")
+            orr = item_range(old, text) or (0, 0)
+            out = region_diff(old, orr[0], orr[1], new, nr[0], nr[1])
+        else:
+            raise SystemExit(f"diff: unknown scope {scope[0]!r}")
+    if not out:
+        raise SystemExit(f"diff {args}: no changes in that scope")
     return "diff", out
 
 
